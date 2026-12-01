@@ -197,8 +197,6 @@ async def run_server():
             except Exception:
                 logger.exception("Task failed during shutdown: %s", task.get_name())
         await release_engine_lease(AsyncSessionLocal, lease_key, owner_id)
-        from src.storage.session import close_database
-        await close_database()
         async with AsyncSessionLocal() as db:
             from sqlalchemy import select
             record = (await db.execute(select(TradingSessionRecord).where(
@@ -207,6 +205,8 @@ async def run_server():
                 record.status = session_end_status
                 record.stopped_at = datetime.now(ZoneInfo("Asia/Kolkata"))
                 await db.commit()
+        from src.storage.session import close_database
+        await close_database()
 
 
 if __name__ == "__main__":

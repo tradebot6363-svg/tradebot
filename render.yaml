@@ -1,6 +1,7 @@
 databases:
   - name: tradebot-postgres
     plan: starter
+    region: singapore
     databaseName: tradebot
     user: tradebot
 
@@ -9,6 +10,7 @@ services:
     name: tradebot
     runtime: docker
     plan: starter
+    region: singapore
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /api/health/ready

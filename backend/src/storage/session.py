@@ -4,6 +4,7 @@ Async database engine & session factory with SQLite WAL mode pragma support.
 """
 from pathlib import Path
 from typing import AsyncGenerator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy import event, text
 from config.settings import global_settings, BASE_DIR
@@ -13,22 +14,50 @@ from src.storage.models import Base
 (BASE_DIR / "data").mkdir(parents=True, exist_ok=True)
 (BASE_DIR / "data" / "ticks").mkdir(parents=True, exist_ok=True)
 
+
+def prepare_async_engine_target(database_url: str) -> tuple[str, dict]:
+    """Translate libpq sslmode query parameters into asyncpg connect_args.
+
+    Alembic's synchronous psycopg2 URL retains sslmode in DATABASE_URL, while
+    SQLAlchemy's asyncpg dialect rejects sslmode as an unknown keyword arg.
+    """
+    if not database_url.startswith("postgresql+asyncpg://"):
+        return database_url, {}
+    parsed = urlsplit(database_url)
+    if not parsed.query:
+        return database_url, {}
+    params = parse_qsl(parsed.query, keep_blank_values=True)
+    connect_args: dict = {}
+    remaining: list[tuple[str, str]] = []
+    for key, value in params:
+        if key.lower() == "sslmode":
+            if value:
+                connect_args["ssl"] = value
+        else:
+            remaining.append((key, value))
+    clean_url = urlunsplit(parsed._replace(query=urlencode(remaining)))
+    return clean_url, connect_args
+
+
 DATABASE_URL = global_settings.DATABASE_URL
 _PREFIX = "sqlite+aiosqlite:///"
 if DATABASE_URL.startswith(_PREFIX) and not Path(DATABASE_URL[len(_PREFIX):]).is_absolute() \
         and ":memory:" not in DATABASE_URL:
     DATABASE_URL = _PREFIX + str(BASE_DIR / DATABASE_URL[len(_PREFIX):])
+_ASYNC_DATABASE_URL, _connect_args = prepare_async_engine_target(DATABASE_URL)
 engine_kwargs = {"echo": False, "future": True}
-if "postgresql+asyncpg://" in DATABASE_URL:
+if _connect_args:
+    engine_kwargs["connect_args"] = _connect_args
+if "postgresql+asyncpg://" in _ASYNC_DATABASE_URL:
     engine_kwargs.update(
         pool_size=10,
         max_overflow=20,
         pool_pre_ping=True,
         pool_recycle=1800,
     )
-elif "sqlite+aiosqlite://" in DATABASE_URL:
+elif "sqlite+aiosqlite://" in _ASYNC_DATABASE_URL:
     engine_kwargs.update(pool_pre_ping=True)
-engine = create_async_engine(DATABASE_URL, **engine_kwargs)
+engine = create_async_engine(_ASYNC_DATABASE_URL, **engine_kwargs)
 
 # Apply SQLite WAL and performance pragmas if using SQLite
 if "sqlite" in DATABASE_URL:

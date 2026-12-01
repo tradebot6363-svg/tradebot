@@ -34,3 +34,18 @@ def test_alembic_upgrade_on_fresh_sqlite(tmp_path):
     assert "fills" in names
     assert "positions" in names
     assert "broker_events" in names
+
+
+def test_prepare_async_engine_target_translates_sslmode():
+    from src.storage.session import prepare_async_engine_target
+
+    url, kwargs = prepare_async_engine_target(
+        "postgresql+asyncpg://user:pass@host:5432/tradebot?sslmode=require&application_name=tb"
+    )
+    assert url == "postgresql+asyncpg://user:pass@host:5432/tradebot?application_name=tb"
+    assert kwargs == {"ssl": "require"}
+
+    sqlite_url, sqlite_kwargs = prepare_async_engine_target("sqlite+aiosqlite:///data/tradebot.db")
+    assert sqlite_url == "sqlite+aiosqlite:///data/tradebot.db"
+    assert sqlite_kwargs == {}
+
