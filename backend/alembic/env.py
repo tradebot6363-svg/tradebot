@@ -18,7 +18,7 @@ def get_url():
     if url.startswith("sqlite+aiosqlite"):
         return url.replace("sqlite+aiosqlite", "sqlite")
     if url.startswith("postgresql+asyncpg"):
-        return url.replace("postgresql+asyncpg", "postgresql")
+        return url.replace("postgresql+asyncpg", "postgresql+psycopg")
     return url
 
 def run_migrations_offline():

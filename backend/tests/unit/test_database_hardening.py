@@ -49,3 +49,12 @@ def test_prepare_async_engine_target_translates_sslmode():
     assert sqlite_url == "sqlite+aiosqlite:///data/tradebot.db"
     assert sqlite_kwargs == {}
 
+
+def test_alembic_get_url_uses_psycopg_for_postgresql():
+    from pathlib import Path
+
+    env_path = Path(__file__).resolve().parents[2] / "alembic" / "env.py"
+    text = env_path.read_text(encoding="utf-8")
+    assert 'url.replace("postgresql+asyncpg", "postgresql+psycopg")' in text
+
+
