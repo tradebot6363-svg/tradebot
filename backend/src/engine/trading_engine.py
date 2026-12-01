@@ -1,0 +1,1315 @@
+"""
+src/engine/trading_engine.py
+The live trading engine. Drives one trading day end-to-end:
+
+  broker login -> instruments -> capture the market-open price -> resolve 3 CE + 3 PE strikes ->
+  evaluate the whole pool -> entry evaluation -> per-contract exchange SL + software SL / target / trailing -> exit -> EOD.
+
+step() is one iteration of the loop (poll quotes, advance the state machine). run_forever() simply
+calls it about once a second; tests drive step() directly with a simulated clock and a fake broker.
+
+Notes
+  * Quotes are polled (the broker adapters expose REST quotes), so a "tick" is one poll cycle (~1s).
+  * Strategy parameters are snapshotted when the session starts (at the open); the trigger window
+    can be safely updated live while the bot is flat and has not traded.
+"""
+import asyncio
+import copy
+import logging
+import time as monotonic_time
+from pathlib import Path
+from dataclasses import dataclass
+from datetime import datetime, date, time as dtime
+from decimal import Decimal
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+from config.settings import AppSettings
+from src.brokers.base import IBrokerAdapter
+from src.brokers.models import BrokerOrderStatus, InstrumentInfo, Quote
+from src.core.calendar import is_trading_day
+from src.core.charges import round_trip_charges, partial_exit_charges
+from src.core.clock import IClock
+from src.core.entry_guard import EntryGuard
+from src.core.fsm import BotLifecycleFSM, BotState
+from src.core.multi_strike import MultiStrikeSelector, StrikePoolConfig
+from src.core.race_arbiter import ExecutionSignal, RaceArbiter
+from src.core.risk import DynamicPositionRiskManager, PreTradeRiskConfig, check_pre_trade
+from src.data.feed_manager import MarketFeedManager
+from src.data.parquet_sink import DailyTickParquetSink
+from src.execution.order_manager import OrderExecutionManager, PlacedOrder
+from src.execution.reconciler import StartupReconciler
+from src.storage.models import KillSwitchLog, Position
+from src.storage.repository import MarketOpenRepository, OrderRepository, PositionRepository, FillRepository
+
+logger = logging.getLogger("TradeBot.Engine")
+
+D = Decimal
+
+
+def _t(hhmm: str) -> dtime:
+    h, m = hhmm.split(":")[:2]
+    return dtime(int(h), int(m))
+
+
+@dataclass
+class PendingEntry:
+    placed: PlacedOrder
+    instrument: InstrumentInfo
+    qty: int
+    trigger_ltp: Decimal
+
+
+@dataclass
+class ActivePosition:
+    db_id: int
+    instrument: InstrumentInfo
+    qty: int
+    entry_price: Decimal
+    entry_time: datetime
+    risk: DynamicPositionRiskManager
+    entry_ref: int                       # db id used to key this position's SL orders
+    initial_qty: Optional[int] = None
+    sl_order: Optional[PlacedOrder] = None
+    last_ltp: Optional[Decimal] = None
+    exiting: bool = False
+    last_exit_attempt: Optional[datetime] = None
+    last_sl_check: Optional[datetime] = None
+
+    @property
+    def symbol(self) -> str:
+        return self.instrument.tradingsymbol
+
+
+class DayContext:
+    def __init__(self, d: date, trading_day: bool):
+        self.date = d
+        self.trading_day = trading_day
+        self.params: Dict[str, Any] = {}
+        self.instruments: List[InstrumentInfo] = []
+        self.by_symbol: Dict[str, InstrumentInfo] = {}
+        self.spot: Optional[InstrumentInfo] = None
+        self.slot_insts: Dict[str, InstrumentInfo] = {}
+        self.opened: set = set()
+        self.prepared = False
+        self.open_captured = False
+        self.skip_reason: Optional[str] = None
+        self.pending: Optional[PendingEntry] = None
+        # Positions are keyed by stable database position id. Multiple broker contracts
+        # may remain open across restarts and each must retain independent risk state.
+        self.positions: Dict[int, ActivePosition] = {}
+        self.adopt_expected = False
+        self.untracked_position = False
+        self.eod_done = False
+        self.last_prepare_attempt: Optional[datetime] = None
+        self.stale_alerted = False
+        self.spot_open: Optional[Decimal] = None
+
+    @property
+    def position(self) -> Optional[ActivePosition]:
+        """Legacy single-position view; never use it for multi-position risk loops."""
+        return next(iter(self.positions.values()), None)
+
+    @position.setter
+    def position(self, value: Optional[ActivePosition]) -> None:
+        # Compatibility for older call sites while the engine migrates to positions.
+        if value is None:
+            self.positions.clear()
+        else:
+            self.positions[value.db_id] = value
+
+
+class TriggerWindowUpdateRejected(Exception):
+    pass
+
+
+class TradingEngine:
+    def __init__(
+        self,
+        settings: AppSettings,
+        broker: IBrokerAdapter,
+        clock: IClock,
+        notifier,
+        state: Dict[str, Any],
+        get_params: Callable[[], Dict[str, Any]],
+        get_pool: Callable[[], StrikePoolConfig],
+        log: Callable[[str, str, str, str], None],
+        broadcast: Optional[Callable[[], Awaitable[None]]] = None,
+        session_factory=None,
+        sink: Optional[DailyTickParquetSink] = None,
+        poll_interval: float = 1.0,
+    ):
+        if session_factory is None:
+            from src.storage.session import AsyncSessionLocal
+            session_factory = AsyncSessionLocal
+        self.settings = settings
+        self.broker = broker
+        self.clock = clock
+        self.notifier = notifier
+        self.state = state
+        self.get_params = get_params
+        self.get_pool = get_pool
+        self._log = log
+        self.broadcast = broadcast
+        self.session_factory = session_factory
+        from config.settings import BASE_DIR
+        ticks_dir = Path(settings.system.ticks_storage_directory)
+        self.sink = sink or DailyTickParquetSink(str(ticks_dir if ticks_dir.is_absolute() else BASE_DIR / ticks_dir))
+        self.poll_interval = poll_interval
+
+        self.fsm = BotLifecycleFSM()
+        self.feed = MarketFeedManager(clock, stale_timeout_seconds=settings.system.stale_feed_timeout_seconds)
+        self.arbiter = RaceArbiter(settings.schedule.trigger_window_start, settings.schedule.trigger_window_end)
+        self.guard = EntryGuard(max_trades_per_day=settings.risk.max_trades_per_day)
+        self.om = OrderExecutionManager(broker, settings.order_execution.max_retries, settings.order_execution.retry_delay_ms, settings.TRADE_MODE, settings.BROKER_TYPE)
+        self.reconciler = StartupReconciler(broker)
+        self.selector: Optional[MultiStrikeSelector] = None
+        self.ctx: Optional[DayContext] = None
+
+        self.paused = False
+        self.killed = False
+        self._lock = asyncio.Lock()
+        self._running = False
+        self._initialized = False
+        self._message = "Starting"
+        self._started_at: Optional[datetime] = None
+        self._last_cycle_started_at: Optional[datetime] = None
+        self._last_cycle_completed_at: Optional[datetime] = None
+        self._last_successful_cycle_at: Optional[datetime] = None
+        self._last_cycle_duration_ms: Optional[float] = None
+        self._last_broker_latency_ms: Optional[float] = None
+        self._consecutive_cycle_failures = 0
+        self._total_cycle_failures = 0
+        self._last_cycle_error: Optional[str] = None
+        self._health_entry_lock = False
+        self._manual_entry_lock = False
+        self._reconciliation_status = "NOT_STARTED"
+        self._lease_owned = False
+        self._lease_owner_id: Optional[str] = None
+        self._fencing_token: Optional[int] = None
+
+    async def update_trigger_window(
+        self,
+        start_time: str,
+        end_time: str,
+        on_commit: Optional[Callable[[], Awaitable[None]]] = None,
+    ) -> bool:
+        """Persist and apply a trigger-window change atomically with respect to engine steps."""
+        RaceArbiter.validate_window(start_time, end_time)
+        async with self._lock:
+            ctx = self.ctx
+            if ctx and (ctx.pending or ctx.positions or ctx.untracked_position):
+                raise TriggerWindowUpdateRejected(
+                    "Trigger window cannot be changed while an order or position is active."
+                )
+
+            if on_commit is not None:
+                await on_commit()
+
+            self.arbiter.set_window(start_time, end_time)
+            if ctx and ctx.params:
+                ctx.params["trigger_window_start"] = start_time
+                ctx.params["trigger_window_end"] = end_time
+
+            now = self.clock.now()
+            ctx_is_today = bool(ctx and ctx.date == now.date())
+            engine_can_start_today = bool(
+                self._running
+                and not ctx_is_today
+                and now.time() >= _t(self.settings.schedule.broker_auth_time)
+            )
+            session_is_open = bool(
+                (ctx_is_today or engine_can_start_today)
+                and now.time() < _t(self.settings.schedule.eod_backup_time)
+                and RaceArbiter._to_seconds(now.strftime("%H:%M:%S"))
+                <= RaceArbiter._to_seconds(end_time)
+                and self.guard.trades_today == 0
+                and not self.arbiter.has_winner
+                and not self.arbiter.is_sealed
+            )
+            window_skip_reasons = {
+                "Started after the trigger window - no session today",
+                "Market open could not be captured inside the trigger window",
+            }
+            if session_is_open and ctx and ctx.skip_reason in window_skip_reasons:
+                ctx.skip_reason = None
+
+            if (
+                session_is_open
+                and ctx
+                and ctx.open_captured
+                and self.fsm.current_state == BotState.MONITORING_EOD
+                and self.guard.trades_today == 0
+                and not self.arbiter.has_winner
+                and not self.killed
+                and not self.paused
+                and not self._health_entry_lock
+                and not self._manual_entry_lock
+            ):
+                self.fsm.transition_to(
+                    BotState.EVALUATING_TRIGGERS,
+                    reason="Trigger window extended by operator",
+                )
+
+            self._message = (
+                "Trigger window updated for the active session"
+                if session_is_open
+                else "Trigger window saved for the next session"
+            )
+            self.state["fsm_state"] = self.fsm.current_state.value
+            self.state["message"] = self._message
+            return session_is_open
+
+    async def apply_live_params(self, params: Dict[str, Any]) -> bool:
+        """Apply safe live parameter updates (lots, SL, target, default averages) while flat."""
+        async with self._lock:
+            ctx = self.ctx
+            if not ctx or not ctx.params or ctx.pending or ctx.positions or ctx.untracked_position:
+                return False
+            for key in ("lots", "stop_loss_points", "target_points", "reference_ce_avg", "reference_pe_avg"):
+                if key in params:
+                    ctx.params[key] = params[key]
+            self.log(
+                "INFO",
+                "STRATEGY",
+                "LIVE_PARAMS_UPDATED",
+                f"lots={ctx.params.get('lots')} sl={ctx.params.get('stop_loss_points')} target={ctx.params.get('target_points')}",
+            )
+            return True
+
+    def configure_lease(self, lease_key: str, owner_id: str, fencing_token: int) -> None:
+        self._lease_owned = True
+        self._lease_owner_id = owner_id
+        self._fencing_token = fencing_token
+
+        async def validate() -> bool:
+            if not self._lease_owned:
+                return False
+            from src.storage.safety import validate_engine_lease
+            valid = await validate_engine_lease(
+                self.session_factory, lease_key, owner_id, fencing_token)
+            if not valid:
+                self._lease_owned = False
+                self._health_entry_lock = True
+                self._manual_entry_lock = True
+                self._reconciliation_status = "LEASE_LOST"
+                self._message = "Trading locked: engine lease lost"
+            return valid
+
+        self.om.configure_lease(validate)
+
+    # =================================================================== lifecycle
+    async def initialize(self) -> None:
+        from src.storage.session import init_db
+        await init_db()
+        self.fsm.transition_to(BotState.RECONCILING, reason="Startup")
+        self.fsm.transition_to(BotState.WAITING_FOR_INPUT, reason="Ready for daily parameters")
+        self._initialized = True
+        await self._publish()
+
+    async def run_forever(self) -> None:
+        self._running = True
+        self._started_at = self.clock.now()
+        while self._running:
+            await self.step()
+            if self._running:
+                await self.clock.sleep(self.poll_interval)
+
+    def stop(self) -> None:
+        self._running = False
+
+    async def step(self) -> None:
+        async with self._lock:
+            now = self.clock.now()
+            started = monotonic_time.perf_counter()
+            self._last_cycle_started_at = now
+            try:
+                await self._step(now)
+                self._last_successful_cycle_at = self.clock.now()
+                self._consecutive_cycle_failures = 0
+                self._last_cycle_error = None
+            except Exception as exc:  # preserve loop for diagnostics, but fail closed on entries
+                self._consecutive_cycle_failures += 1
+                self._total_cycle_failures += 1
+                self._last_cycle_error = f"{type(exc).__name__}: {exc}"[:500]
+                if self._consecutive_cycle_failures >= 3:
+                    self._health_entry_lock = True
+                logger.exception("Engine step failed (consecutive=%d)", self._consecutive_cycle_failures)
+                self.log("ERROR", "ENGINE", "STEP_FAILED", self._last_cycle_error)
+            finally:
+                self._last_cycle_completed_at = self.clock.now()
+                self._last_cycle_duration_ms = round((monotonic_time.perf_counter() - started) * 1000, 2)
+                await self._publish()
+
+    def health_snapshot(self) -> Dict[str, Any]:
+        now = self.clock.now()
+        last = self._last_cycle_completed_at
+        cycle_age = (now - last).total_seconds() if last else None
+        max_age = max(10.0, float(self.poll_interval) * 5.0)
+        loop_healthy = bool(self._running and last and cycle_age is not None and 0 <= cycle_age <= max_age)
+        feed_required = bool(self.ctx and self.ctx.prepared and (self.ctx.positions or self.ctx.pending or self.ctx.open_captured))
+        required_symbols = [inst.tradingsymbol for inst in self._poll_set()] if feed_required else []
+        feed_healthy = not self.feed.stale_symbols(required_symbols) if feed_required else True
+        trading_ready = bool(loop_healthy and self._consecutive_cycle_failures < 3 and not self._health_entry_lock and not self._manual_entry_lock
+                             and self._lease_owned
+                             and feed_healthy and not (self.ctx and self.ctx.untracked_position)
+                             and self._reconciliation_status in {"RECONCILED_FLAT", "RECONCILED_TRACKED"})
+        return {
+            "running": self._running, "loop_healthy": loop_healthy,
+            "last_cycle_started_at": self._last_cycle_started_at.isoformat() if self._last_cycle_started_at else None,
+            "last_cycle_completed_at": last.isoformat() if last else None,
+            "last_successful_cycle_at": self._last_successful_cycle_at.isoformat() if self._last_successful_cycle_at else None,
+            "cycle_age_seconds": round(cycle_age, 3) if cycle_age is not None else None,
+            "cycle_duration_ms": self._last_cycle_duration_ms,
+            "broker_latency_ms": self._last_broker_latency_ms,
+            "consecutive_failures": self._consecutive_cycle_failures,
+            "total_failures": self._total_cycle_failures,
+            "last_error_type": self._last_cycle_error.split(":", 1)[0] if self._last_cycle_error else None,
+            "entry_lock": bool(self._health_entry_lock or self._manual_entry_lock), "manual_entry_lock": self._manual_entry_lock, "feed_healthy": feed_healthy,
+            "feed_required": feed_required, "reconciliation": self._reconciliation_status,
+            "lease_owned": self._lease_owned,
+            "lease_owner_id": self._lease_owner_id,
+            "fencing_token": self._fencing_token,
+            "trading_ready": trading_ready,
+        }
+
+    # =================================================================== main step
+    async def _step(self, now: datetime) -> None:
+        if self.ctx is None or self.ctx.date != now.date():
+            await self._new_day(now)
+        ctx = self.ctx
+
+        if self.killed:                                   # no entries; continuously reconcile/cancel/flatten
+            if ctx.pending:
+                await self._cancel_pending_for_kill(now)
+            for open_position in list(ctx.positions.values()):
+                await self._exit(now, "KILL_SWITCH", open_position)
+            return
+        if not ctx.trading_day:
+            self._message = "Exchange holiday / weekend - idle"
+            return
+
+        sched = self.settings.schedule
+        t = now.time()
+        auth_t, open_t = _t(sched.broker_auth_time), _t(sched.market_open_time)
+        sq_t, eod_t = _t(sched.auto_square_off_time), _t(sched.eod_backup_time)
+        window_end_t = _t(self.arbiter.window_end)
+
+        if t >= eod_t:
+            await self._eod(now)
+            return
+        if ctx.skip_reason and not ctx.positions:
+            self._message = ctx.skip_reason
+            return
+
+        if not ctx.prepared:
+            needed = t <= window_end_t or ctx.adopt_expected
+            if not needed:
+                ctx.skip_reason = "Started after the trigger window - no session today"
+                return
+            if t < auth_t:
+                self._message = f"Waiting for {sched.broker_auth_time} broker login"
+                return
+            await self._prepare(now)
+            if not ctx.prepared:
+                return
+
+        quotes = await self._poll(now)
+
+        for recovered_position in list(ctx.positions.values()):
+            await self._manage_position(now, quotes, sq_t, recovered_position)
+        if ctx.pending:
+            await self._manage_pending_entry(now)
+
+        if t < open_t and not ctx.positions:
+            self._message = f"Waiting for market open {sched.market_open_time}"
+            return
+        if not ctx.open_captured and not ctx.positions:
+            if t > window_end_t:
+                ctx.skip_reason = "Market open could not be captured inside the trigger window"
+                return
+            await self._capture_open(now, quotes)
+            if not ctx.open_captured:
+                return
+
+        if self.selector and not self.paused and not ctx.pending and not ctx.positions and not ctx.untracked_position and not self._health_entry_lock and not self._manual_entry_lock:
+            if t <= window_end_t:
+                self._message = "Evaluating strike pool"
+                await self._evaluate(now, quotes)
+            elif self.fsm.current_state == BotState.EVALUATING_TRIGGERS:
+                self.fsm.transition_to(BotState.MONITORING_EOD, reason="Trigger window ended without a trade")
+                self.log("INFO", "STRATEGY", "WINDOW_CLOSED", "Trigger window ended; no further entries today.")
+        if self.paused:
+            self._message = "PAUSED by operator (open positions are still managed)"
+
+    # =================================================================== day roll
+    async def _new_day(self, now: datetime) -> None:
+        d = now.date()
+        nxt = {BotState.MONITORING_EOD: BotState.ARCHIVING_AND_BACKUP, BotState.ARCHIVING_AND_BACKUP: BotState.SYSTEM_IDLE,
+               BotState.SYSTEM_IDLE: BotState.WAITING_FOR_INPUT}
+        if not self.killed:
+            for _ in range(4):
+                cur = self.fsm.current_state
+                if cur in nxt:
+                    self.fsm.transition_to(nxt[cur], reason="New trading day")
+        self.ctx = DayContext(d, is_trading_day(d))
+        self.selector = None
+        self.arbiter.reset_for_new_day()
+        self.guard.reset_for_new_day()
+        self.paused = False
+        async with self.session_factory() as s:
+            entries = await OrderRepository.count_entry_orders(s, d.isoformat())
+            open_rows = await PositionRepository.get_open_all(s)
+        # a restart must never be able to create a second entry
+        self.guard.seed(entries, position_open=bool(open_rows))
+        # Always perform broker reconciliation on process/day startup, even after the
+        # entry window. An untracked broker position/order must never be skipped because
+        # the bot started late. The trigger window still independently blocks new entries.
+        self.ctx.adopt_expected = True
+        if self.ctx.trading_day:
+            self.log("INFO", "FSM", "NEW_TRADING_DAY", f"{d.isoformat()} | entries already today: {entries} | open positions: {len(open_rows)}")
+        else:
+            self.log("INFO", "FSM", "NON_TRADING_DAY", f"{d.isoformat()} is a weekend or NSE holiday.")
+
+    # =================================================================== prepare (login, instruments, reconcile)
+    async def _prepare(self, now: datetime) -> None:
+        ctx = self.ctx
+        if ctx.last_prepare_attempt and (now - ctx.last_prepare_attempt).total_seconds() < 30:
+            return
+        ctx.last_prepare_attempt = now
+        self._advance(BotState.PREPARING_SESSION)
+        params = dict(self.get_params())
+        self._message = "Logging in to broker"
+        if not await self.broker.authenticate():
+            self._message = "Broker login FAILED - retrying every 30s"
+            self.log("CRITICAL", "BROKER", "AUTH_FAILED", "Broker authentication failed (paper mode also needs live market-data credentials).")
+            await self._notify("TradeBot: broker authentication FAILED")
+            return
+        exchange = params.get("exchange", "NFO")
+        instruments = await self.broker.get_instruments(exchange)
+        if not instruments:
+            self._message = "Instrument master unavailable - retrying"
+            self.log("CRITICAL", "BROKER", "NO_INSTRUMENTS", f"Could not load {exchange} instruments.")
+            return
+        spot = self.broker.get_spot_instrument(params.get("underlying", "NIFTY"))
+        if spot is None:
+            ctx.skip_reason = f"No spot-index definition for {params.get('underlying')} - cannot capture market open"
+            self.log("CRITICAL", "STRATEGY", "NO_SPOT_INSTRUMENT", ctx.skip_reason)
+            return
+
+        ctx.instruments = instruments
+        ctx.by_symbol = {i.tradingsymbol: i for i in instruments}
+        ctx.spot = spot
+        await self._reconcile(now)
+        self._advance(BotState.CONNECTING_FEED)
+        probe = await self.broker.get_quotes([spot])
+        if spot.tradingsymbol not in probe:
+            self._message = "Market data not available yet - retrying"
+            self.log("WARNING", "FEED", "NO_QUOTE", "Spot quote unavailable; retrying.")
+            return
+        self._advance(BotState.WAITING_MARKET_OPEN)
+        ctx.prepared = True
+        self._message = "Session prepared"
+        self.log("INFO", "FSM", "SESSION_PREPARED", f"{len(instruments)} {exchange} instruments loaded; spot = {spot.tradingsymbol}")
+
+    async def _reconcile(self, now: datetime) -> None:
+        ctx = self.ctx
+        params = self.get_params()
+        try:
+            async with self.session_factory() as s:
+                rec = await self.reconciler.reconcile(s, now.date().isoformat(), params.get("underlying", "NIFTY"), self.settings.TRADE_MODE)
+                self._reconciliation_status = rec.get("status", "UNKNOWN")
+                status = rec["status"]
+                self.log("INFO", "RECON", "RECONCILED", f"status={status} entries_today={rec['entries_today']}")
+                if status == "RECONCILED_TRACKED" and rec["db_positions"] and len(rec["db_positions"]) == len(rec["broker_positions"]):
+                    broker_by_key = {(bp.exchange.upper(), bp.tradingsymbol.upper()): bp for bp in rec["broker_positions"]}
+                    for row in rec["db_positions"]:
+                        key = (str(row.exchange or "NFO").upper(), row.symbol.upper())
+                        bp = broker_by_key.get(key)
+                        if bp is None:
+                            raise RuntimeError(f"Broker position missing for persisted position {row.symbol}")
+                        inst = ctx.by_symbol.get(row.symbol)
+                        if inst is None:
+                            raise RuntimeError(f"Open position {row.symbol} missing from instrument master")
+                        risk = self._make_risk(D(row.entry_price), row.quantity, params)
+                        risk.current_stop_loss, risk.target_price = D(row.current_stop_loss), D(row.target_price)
+                        risk.highest_ltp_seen = D(row.highest_ltp_seen)
+                        risk.is_trailing_active = risk.current_stop_loss > D(row.entry_price) - risk.stop_loss_points
+                        sl_row = await OrderRepository.find_open_sl(s, now.date().isoformat(), row.symbol)
+                        sl = PlacedOrder(sl_row.broker_order_id, sl_row.id, BrokerOrderStatus.TRIGGER_PENDING) if sl_row and sl_row.broker_order_id else None
+                        pos = ActivePosition(row.id, inst, row.quantity, D(row.entry_price), row.entry_time, risk,
+                                             entry_ref=row.id, initial_qty=int(row.initial_quantity or row.quantity),
+                                             sl_order=sl, last_ltp=D(bp.last_price))
+                        ctx.positions[row.id] = pos
+                        if sl is None:
+                            await self._restore_sl(s, now, pos, self._exchange())
+                            if pos.sl_order is None:
+                                ctx.untracked_position = True
+                                self.log("CRITICAL", "RISK", "RECOVERY_SL_NOT_CONFIRMED",
+                                         f"{row.symbol}: position recovered but protective SL could not be confirmed; entries remain locked.")
+                        ctx.slot_insts[inst.tradingsymbol] = inst
+                        self.log("WARNING", "RECON", "POSITION_ADOPTED",
+                                 f"{row.symbol} qty={row.quantity} @ {row.entry_price}")
+                    ctx.params = dict(params)
+                    self.guard.seed(rec["entries_today"], position_open=bool(ctx.positions))
+                    self._advance(BotState.EVALUATING_TRIGGERS)
+                    self.fsm.transition_to(BotState.ORDER_SUBMITTED, reason="Adopting recovered positions")
+                    self.fsm.transition_to(BotState.POSITION_ACTIVE, reason="Recovered positions adopted")
+                elif status == "RECONCILED_FLAT":
+                    self.guard.seed(rec["entries_today"], position_open=False)
+                else:
+                    # Any multi-position or broker/DB mismatch is a hard entry lock.
+                    ctx.untracked_position = True
+                    self.guard.seed(rec["entries_today"], position_open=True)
+                    self.log("CRITICAL", "RECON", "RECONCILIATION_MISMATCH",
+                             f"Manual reconciliation required: {status}; bot entries disabled.")
+                    await self._notify("TradeBot: broker/database position mismatch. Automated entries disabled; reconcile manually.")
+        except Exception as exc:
+            # Fail closed: position API outage is not a flat account.
+            self._reconciliation_status = "FAILED"
+            ctx.untracked_position = True
+            self.guard.seed(0, position_open=True)
+            self.log("CRITICAL", "RECON", "BROKER_STATE_UNKNOWN", f"Cannot reconcile broker state; entries disabled: {exc}")
+            await self._notify("TradeBot: broker position state unavailable. Trading disabled pending reconciliation.")
+        ctx.adopt_expected = False
+
+    async def apply_strike_pool(self, config: StrikePoolConfig) -> None:
+        """Atomically apply a new CE/PE pool while the engine is running.
+
+        The session-open baseline and entry guard are retained. Condition counters are
+        intentionally reset for the new configuration; existing/pending positions keep
+        their original InstrumentInfo and continue to be polled/managed.
+        """
+        async with self._lock:
+            errors, _ = config.validate(int(self.get_params().get("strike_step", 50)))
+            if errors:
+                raise ValueError("Invalid strike pool: " + "; ".join(errors))
+            ctx = self.ctx
+            if not ctx or not ctx.prepared or not ctx.open_captured or not self.selector:
+                return
+            if ctx.spot_open is None:
+                raise RuntimeError("Cannot apply live strike changes: captured market-open baseline is missing")
+            # Build a replacement selector before mutating live state. If resolution fails,
+            # the old selector and subscriptions remain untouched.
+            replacement = MultiStrikeSelector(
+                copy.deepcopy(config), self.arbiter, self.guard,
+                underlying=ctx.params.get("underlying", "NIFTY"),
+                strike_step=int(ctx.params.get("strike_step", 50)),
+            )
+            previous_selector = self.selector
+            slots = replacement.start_session(ctx.spot_open, ctx.instruments, ctx.date)
+            # Preserve the day's already-awarded execution token across a live edit.
+            replacement.winner_symbol = previous_selector.winner_symbol
+            new_instruments: Dict[str, InstrumentInfo] = {}
+            for slot in slots:
+                if slot.enabled and slot.resolved and slot.symbol in ctx.by_symbol:
+                    new_instruments[slot.symbol] = ctx.by_symbol[slot.symbol]
+            if ctx.pending:
+                new_instruments[ctx.pending.instrument.tradingsymbol] = ctx.pending.instrument
+            for active_position in ctx.positions.values():
+                new_instruments[active_position.instrument.tradingsymbol] = active_position.instrument
+            old_symbols = set(ctx.slot_insts)
+            # Stage the full desired subscription set (including immutable open/pending
+            # contracts) and ask the adapter to reconcile it before swapping strategy state.
+            desired_by_key = {(i.exchange, str(i.instrument_token)): i for i in ([ctx.spot] if ctx.spot else []) + list(new_instruments.values())}
+            desired = list(desired_by_key.values())
+            adapter = self.broker
+            reconcile = getattr(adapter, "reconcile_market_data", None)
+            if not callable(reconcile):
+                reconcile = getattr(getattr(adapter, "data_source", None), "reconcile_market_data", None)
+            if callable(reconcile):
+                await reconcile(desired)
+            # No await between subscription success and publishing the new selector.
+            self.selector = replacement
+            ctx.slot_insts = new_instruments
+            ctx.opened = set()
+            self.state["strike_pool_revision"] = int(self.state.get("strike_pool_revision", 0)) + 1
+            self.state["strike_pool_applied_at"] = self.clock.now().isoformat()
+            self.log("INFO", "STRATEGY", "STRIKE_POOL_LIVE_APPLIED",
+                     f"Revision {self.state['strike_pool_revision']} | removed={sorted(old_symbols-set(new_instruments))} | active={sorted(new_instruments)} | open/pending positions preserved={bool(ctx.positions or ctx.pending)}")
+
+    # =================================================================== market data
+    def _poll_set(self) -> List[InstrumentInfo]:
+        ctx = self.ctx
+        out = [ctx.spot] if ctx.spot else []
+        out += list(ctx.slot_insts.values())
+        # A pending or open trade remains subscribed even when its strike is removed
+        # from the configurable pool. Position identity is immutable after entry.
+        if ctx.pending:
+            out.append(ctx.pending.instrument)
+        out.extend(pos.instrument for pos in ctx.positions.values())
+        unique = { (i.exchange, str(i.instrument_token)): i for i in out if i is not None }
+        return list(unique.values())
+
+    async def _poll(self, now: datetime) -> Dict[str, Quote]:
+        ctx = self.ctx
+        if self.fsm.current_state == BotState.MONITORING_EOD and not ctx.positions:
+            return {}
+        broker_started = monotonic_time.perf_counter()
+        quotes = await self.broker.get_quotes(self._poll_set())
+        self._last_broker_latency_ms = round((monotonic_time.perf_counter() - broker_started) * 1000, 2)
+        if quotes:
+            for sym, q in quotes.items():
+                self.feed.on_tick_received(sym, q.ltp)
+                self.sink.record_tick(now, sym, q.ltp)
+            await self.broker.on_market_data(quotes)
+            if len(self.sink._buffer) > 20000:
+                self.sink.flush_to_disk(now.date().isoformat())
+        requested = self._poll_set()
+        missing_symbols = [inst.tradingsymbol for inst in requested if inst.tradingsymbol not in quotes]
+        healthy = not missing_symbols and (self.feed.check_feed_health() if (quotes or self.feed.last_tick_time) else True)
+        self.state["stale_feed"] = not healthy
+        self.state["stale_symbols"] = missing_symbols
+        self.state["last_quote_poll_at"] = now.isoformat()
+        if not healthy and ctx.positions and not ctx.stale_alerted:
+            ctx.stale_alerted = True
+            self.log("CRITICAL", "FEED", "STALE_FEED", "No market data while a position is open. Exchange SL (if placed) is the only protection.")
+            await self._notify("TradeBot: market data STALE with an open position")
+        if healthy:
+            ctx.stale_alerted = False
+        if ctx.spot and ctx.spot.tradingsymbol in quotes:
+            self.state["spot_price"] = float(quotes[ctx.spot.tradingsymbol].ltp)
+        return quotes
+
+    # =================================================================== open capture
+    async def _capture_open(self, now: datetime, quotes: Dict[str, Quote]) -> None:
+        ctx = self.ctx
+        q = quotes.get(ctx.spot.tradingsymbol)
+        if q is None:
+            self._message = "Waiting for spot quote at the open"
+            return
+        # The strategy baseline must be the broker-provided session open, not a later LTP.
+        # If the official open is unavailable, wait for a valid quote instead of fabricating it.
+        if q.open is None or q.open <= 0:
+            self._message = "Waiting for verified official market-open price"
+            return
+        spot_open = q.open
+        ctx.spot_open = D(str(spot_open))
+        self._advance(BotState.CAPTURING_OPEN)
+        ctx.params = dict(self.get_params())                 # frozen for the session
+        pool = copy.deepcopy(self.get_pool())
+        self.arbiter.set_window(ctx.params.get("trigger_window_start", "09:15"), ctx.params.get("trigger_window_end", "09:20"))
+        try:
+            self.selector = MultiStrikeSelector(pool, self.arbiter, self.guard,
+                                                underlying=ctx.params.get("underlying", "NIFTY"),
+                                                strike_step=int(ctx.params.get("strike_step", 50)))
+        except ValueError as exc:
+            ctx.skip_reason = f"Strike pool invalid: {exc}"
+            self.log("CRITICAL", "STRATEGY", "POOL_INVALID", ctx.skip_reason)
+            return
+        slots = self.selector.start_session(D(str(spot_open)), ctx.instruments, now.date())
+        for s in slots:
+            if not s.enabled:
+                continue
+            if s.resolved and s.symbol in ctx.by_symbol:
+                ctx.slot_insts[s.symbol] = ctx.by_symbol[s.symbol]
+            else:
+                self.log("WARNING", "STRATEGY", "STRIKE_UNAVAILABLE", f"{s.side.value} {s.strike} has no listed contract; it will not trade.")
+        if not self.guard.can_enter(now).allowed:            # restart after a trade: stay sealed
+            self.selector.restore_after_restart(self.guard.trades_today, self.guard.state.value == "POSITION_OPEN",
+                                                self.guard.state.value == "ENTRY_PENDING", None, now)
+        ctx.open_captured = True
+        async with self.session_factory() as sess:
+            await MarketOpenRepository.save(sess, now.date().isoformat(), now, D(str(spot_open)), "PENDING_DIRECTION",
+                                            f"Session open captured at {spot_open}")
+        self._advance(BotState.EVALUATING_TRIGGERS)
+        self.state["spot_open"] = float(spot_open)
+        self.log("INFO", "STRATEGY", "OPEN_CAPTURED",
+                 f"Market open {spot_open} | CE strikes {[s.strike for s in pool.ce_slots]} | PE strikes {[s.strike for s in pool.pe_slots]}")
+
+    # =================================================================== evaluation / entry
+    async def _evaluate(self, now: datetime, quotes: Dict[str, Quote]) -> None:
+        ctx, sel = self.ctx, self.selector
+        spot_q = quotes.get(ctx.spot.tradingsymbol) if ctx.spot else None
+        if spot_q is None:
+            self.log("WARNING", "FEED", "SPOT_QUOTE_MISSING", "Spot quote missing; strategy evaluation skipped for this cycle.")
+            return
+        sel.on_spot_tick(spot_q.ltp)
+        required_symbols = [
+            slot.symbol for slot in sel.slots
+            if slot.enabled and slot.resolved and slot.symbol
+        ]
+        missing_symbols = [
+            symbol for symbol in required_symbols
+            if symbol not in quotes
+            or (symbol not in ctx.opened and (quotes[symbol].open is None or quotes[symbol].open <= 0))
+        ]
+        if missing_symbols:
+            sel.mark_feed_missing(missing_symbols)
+            self._message = "Waiting for fresh quotes and official opens for all enabled strikes"
+            return
+        for sym, inst in ctx.slot_insts.items():
+            q = quotes.get(sym)
+            if q is None:
+                continue
+            if sym not in ctx.opened:
+                if not q.open:
+                    continue                                 # contract has not traded yet
+                sel.on_option_open(sym, q.open)
+                ctx.opened.add(sym)
+            signal = sel.on_option_tick(sym, q.ltp, now)
+            if signal:
+                await self._enter(now, signal, inst, q)
+                break
+
+    async def _enter(self, now: datetime, signal: ExecutionSignal, inst: InstrumentInfo, q: Quote) -> None:
+        ctx, params = self.ctx, self.ctx.params
+        lots = int(params.get("lots", 1))
+        qty = lots * inst.lot_size
+        r = self.settings.risk
+        async with self.session_factory() as s:
+            day_pnl = await PositionRepository.realized_net_today(s, now.date().isoformat())
+        reject = check_pre_trade(
+            PreTradeRiskConfig(r.max_bid_ask_spread_points, r.min_market_depth_quantity, r.max_order_value_inr,
+                               r.max_lots_cap, r.max_daily_loss_inr),
+            bid=q.bid, ask=q.ask, depth_qty=q.depth_qty, order_value=q.ltp * qty, lots=lots, day_pnl=day_pnl)
+        if reject:
+            self.selector.on_entry_rejected(signal.symbol)
+            self.log("WARNING", "RISK", "ENTRY_BLOCKED", f"{signal.symbol}: {reject.value}")
+            return
+        self.fsm.transition_to(BotState.ORDER_SUBMITTED, reason=f"Signal {signal.symbol}")
+        self.log("INFO", "RACE_ARBITER", "SIGNAL_WON", f"{signal.symbol} @ {signal.trigger_price} | {signal.reason}")
+        eo = self.settings.order_execution
+        async with self.session_factory() as s:
+            placed = await self.om.execute_entry(
+                s, now.date().isoformat(), signal.symbol, qty, eo.order_type, signal.trigger_price,
+                eo.limit_buffer_points, params.get("exchange", "NFO"), self.settings.risk.max_trades_per_day, inst.tick_size)
+        if placed is None:
+            self.selector.on_entry_rejected(signal.symbol)
+            self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="Entry order rejected")
+            self.log("CRITICAL", "EXECUTION", "ENTRY_REJECTED", f"{signal.symbol}: broker rejected the entry; trade returned.")
+            await self._notify(f"TradeBot: entry REJECTED for {signal.symbol}")
+            return
+        ctx.pending = PendingEntry(placed, inst, qty, signal.trigger_price)
+        self.log("INFO", "EXECUTION", "ORDER_PLACED", f"BUY {qty} {signal.symbol} ({eo.order_type}) id={placed.broker_order_id}")
+        await self._manage_pending_entry(now)
+
+    async def _manage_pending_entry(self, now: datetime) -> None:
+        ctx = self.ctx
+        pend = ctx.pending
+        async with self.session_factory() as s:
+            info = await self.om.sync_order(s, pend.placed, now)
+            if info.status == BrokerOrderStatus.COMPLETE:
+                await self._open_position(s, now, pend, info.average_price, info.filled_qty or pend.qty)
+                return
+            if info.status == BrokerOrderStatus.PARTIALLY_FILLED and info.filled_qty > 0:
+                # Cancel the unfilled remainder, then protect the broker-confirmed filled quantity.
+                cancel_ok = await self.om.cancel(s, pend.placed)
+                terminal = await self.om.sync_order(s, pend.placed, now)
+                if cancel_ok and terminal.status in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.COMPLETE):
+                    await self._open_position(s, now, pend, terminal.average_price or info.average_price, terminal.filled_qty or info.filled_qty)
+                else:
+                    self.log("CRITICAL", "EXECUTION", "PARTIAL_ENTRY_UNCONFIRMED", f"{pend.instrument.tradingsymbol}: partial fill {info.filled_qty}; remainder state unresolved, keeping order locked.")
+                return
+            if info.status in (BrokerOrderStatus.REJECTED, BrokerOrderStatus.CANCELLED):
+                ctx.pending = None
+                self.selector.on_entry_rejected(pend.instrument.tradingsymbol)
+                self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason=f"Entry {info.status.value}")
+                self.log("WARNING", "EXECUTION", "ENTRY_NOT_FILLED", f"{pend.instrument.tradingsymbol}: {info.status.value} {info.message or ''}")
+                return
+            # still resting: cancel once the trigger window is over (unfilled_0920_action = CANCEL)
+            if now.time() > _t(self.arbiter.window_end) and self.settings.order_execution.unfilled_0920_action == "CANCEL":
+                cancelled = await self.om.cancel(s, pend.placed)
+                info = await self.om.sync_order(s, pend.placed, now)
+                if info.status == BrokerOrderStatus.COMPLETE:      # filled while we were cancelling
+                    await self._open_position(s, now, pend, info.average_price, info.filled_qty or pend.qty)
+                    return
+                if info.status in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
+                    ctx.pending = None
+                    self.guard.on_entry_unfilled()
+                    self.fsm.transition_to(BotState.MONITORING_EOD, reason="Entry unfilled at window end; cancellation confirmed")
+                    self.log("WARNING", "EXECUTION", "ENTRY_CANCELLED", f"{pend.instrument.tradingsymbol} cancellation confirmed.")
+                    await self._notify(f"TradeBot: entry for {pend.instrument.tradingsymbol} cancellation confirmed")
+                else:
+                    self.log("CRITICAL", "EXECUTION", "ENTRY_CANCEL_UNCONFIRMED",
+                             f"{pend.instrument.tradingsymbol}: cancel request={cancelled}; broker status={info.status.value}; retaining pending order.")
+
+    def _make_risk(self, entry: Decimal, qty: int, params: Dict[str, Any]) -> DynamicPositionRiskManager:
+        r = self.settings.risk
+        return DynamicPositionRiskManager(
+            entry_price=D(entry), quantity=qty,
+            stop_loss_points=D(str(params.get("stop_loss_points", r.stop_loss_points))),
+            target_points=D(str(params.get("target_points", r.target_points))),
+            trailing_enabled=r.trailing_sl_enabled,
+            trailing_activation_points=r.trailing_activation_points,
+            trailing_step_points=r.trailing_step_points)
+
+    async def _open_position(self, s, now: datetime, pend: PendingEntry, avg_price: Optional[Decimal], qty: int) -> None:
+        ctx = self.ctx
+        entry = avg_price if avg_price else pend.trigger_ltp
+        if not avg_price:
+            self.log("WARNING", "EXECUTION", "FILL_PRICE_UNKNOWN", "Broker gave no average price; using trigger LTP for SL/target.")
+        risk = self._make_risk(entry, qty, ctx.params)
+        row = await PositionRepository.open_position(
+            s, trading_date=now.date().isoformat(), symbol=pend.instrument.tradingsymbol, quantity=qty,
+            entry_price=entry, entry_time=now, current_stop_loss=risk.current_stop_loss,
+            target_price=risk.target_price, highest_ltp_seen=entry, trading_mode=self.settings.TRADE_MODE,
+            exchange=pend.instrument.exchange, instrument_token=pend.instrument.instrument_token,
+            option_type=pend.instrument.instrument_type, strike=pend.instrument.strike,
+            expiry=pend.instrument.expiry.isoformat() if pend.instrument.expiry else None,
+            lot_size=pend.instrument.lot_size)
+        self.guard.on_entry_filled()
+        pos = ActivePosition(row.id, pend.instrument, qty, D(entry), now, risk, entry_ref=row.id,
+                             initial_qty=qty, last_ltp=D(entry))
+        pos.sl_order = await self.om.place_exchange_stop_loss(
+            s, now.date().isoformat(), row.id, pos.symbol, qty, risk.current_stop_loss,
+            ctx.params.get("exchange", "NFO"), tick=pend.instrument.tick_size)
+        ctx.position, ctx.pending = pos, None
+        self.fsm.transition_to(BotState.POSITION_ACTIVE, reason="Entry filled")
+        self.log("INFO", "EXECUTION", "ORDER_FILLED",
+                 f"{pos.symbol} x{qty} @ {entry} | SL {risk.current_stop_loss} | target {risk.target_price} | "
+                 f"exchange SL: {'placed' if pos.sl_order else 'FAILED - software SL only'}")
+        if pos.sl_order is None:
+            self.log("CRITICAL", "RISK", "SL_ORDER_FAILED", "Exchange stop-loss could not be placed; relying on software SL.")
+            await self._notify(f"TradeBot: EXCHANGE SL FAILED for {pos.symbol}")
+        await self._notify(f"TradeBot: ENTRY {pos.symbol} x{qty} @ {entry}")
+
+    # =================================================================== position management
+    async def _manage_position(self, now: datetime, quotes: Dict[str, Quote], sq_t: dtime,
+                               pos: Optional[ActivePosition] = None) -> None:
+        pos = pos or self.ctx.position
+        if pos is None:
+            return
+        q = quotes.get(pos.symbol)
+        if q:
+            pos.last_ltp = q.ltp
+        # did the exchange SL already fire?
+        if pos.sl_order and (pos.last_sl_check is None or (now - pos.last_sl_check).total_seconds() >= 3):
+            pos.last_sl_check = now
+            async with self.session_factory() as s:
+                info = await self.om.sync_order(s, pos.sl_order, now)
+            if info.status == BrokerOrderStatus.COMPLETE:
+                await self._finalize_exit(now, info.average_price or pos.risk.current_stop_loss, "EXCHANGE_SL", pos)
+                return
+        if now.time() >= sq_t:
+            await self._exit(now, "AUTO_SQUAREOFF", pos)
+            return
+        if q is None:
+            return
+        async with self.session_factory() as s:
+            realized = await PositionRepository.realized_net_today(s, now.date().isoformat())
+        # Daily loss is an account/strategy-level limit: include every managed open
+        # contract, not only the position currently being iterated.
+        unreal = Decimal("0")
+        for active in self.ctx.positions.values():
+            active_quote = quotes.get(active.symbol)
+            mark = active_quote.ltp if active_quote else (active.last_ltp or active.entry_price)
+            unreal += (mark - active.entry_price) * active.qty
+        if realized + unreal <= -self.settings.risk.max_daily_loss_inr:
+            self.killed = self.paused = True
+            self.log("CRITICAL", "RISK", "MAX_DAILY_LOSS",
+                     f"Aggregate realized + unrealized P&L {realized + unreal:.2f} breached daily loss limit.")
+            for active in list(self.ctx.positions.values()):
+                active.last_exit_attempt = None
+                await self._exit(now, "MAX_DAILY_LOSS", active)
+            return
+        exit_now, reason, new_sl = pos.risk.on_tick(q.ltp)
+        if new_sl is not None:
+            await self._ratchet(now, pos, new_sl)
+        if exit_now:
+            await self._exit(now, reason, pos)
+
+    def _exchange(self) -> str:
+        return (self.ctx.params or self.get_params()).get("exchange", "NFO")
+
+    async def _ratchet(self, now: datetime, pos: ActivePosition, new_sl: Decimal) -> None:
+        async with self.session_factory() as s:
+            await PositionRepository.update_risk(s, pos.db_id, new_sl, pos.risk.highest_ltp_seen)
+            if pos.sl_order is None:
+                # DB updated; confirm in-memory even without an exchange SL
+                pos.risk.confirm_sl_ratchet(new_sl)
+                return
+            if await self.om.modify_exchange_stop_loss(s, pos.sl_order, new_sl, tick=pos.instrument.tick_size):
+                pos.risk.confirm_sl_ratchet(new_sl)
+                self.log("INFO", "RISK", "TRAILING_SL_RATCHET", f"{pos.symbol}: SL -> {new_sl}")
+                return
+            # Never place a replacement until broker confirms the old SL is terminal.
+            cancelled = await self.om.cancel(s, pos.sl_order)
+            old_status = await self.om.sync_order(s, pos.sl_order, now)
+            if not cancelled or old_status.status not in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
+                self.log("CRITICAL", "RISK", "SL_REPLACEMENT_BLOCKED",
+                         f"{pos.symbol}: old SL cancellation is unconfirmed; replacement suppressed.")
+                return
+            pos.sl_order = await self.om.place_exchange_stop_loss(
+                s, now.date().isoformat(), pos.entry_ref, pos.symbol, pos.qty, new_sl, self._exchange(),
+                tick=pos.instrument.tick_size)
+            if pos.sl_order is None:
+                self.log("CRITICAL", "RISK", "SL_REPLACE_FAILED", f"{pos.symbol}: could not move exchange SL; software SL only.")
+            else:
+                pos.risk.confirm_sl_ratchet(new_sl)
+
+    async def _exit(self, now: datetime, reason: str, position: Optional[ActivePosition] = None) -> bool:
+        pos = position or self.ctx.position
+        if pos is None or pos.exiting:
+            return False
+        if pos.last_exit_attempt and (now - pos.last_exit_attempt).total_seconds() < 5:
+            return False
+        pos.last_exit_attempt = now
+        pos.exiting = True
+        try:
+            exchange = self._exchange()
+            async with self.session_factory() as s:
+                # 1. cancel the exchange SL first so it can never double-sell the position
+                if pos.sl_order:
+                    cancel_ack = await self.om.cancel(s, pos.sl_order)
+                    sl_state = await self.om.sync_order(s, pos.sl_order, now)
+                    if sl_state.status == BrokerOrderStatus.COMPLETE:
+                        await self._finalize_exit(now, sl_state.average_price or pos.risk.current_stop_loss, "EXCHANGE_SL", pos)
+                        return True
+                    if sl_state.status not in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
+                        self.log("CRITICAL", "EXECUTION", "SL_CANCEL_UNCONFIRMED",
+                                 f"{pos.symbol}: cancel_ack={cancel_ack}, broker SL state={sl_state.status.value}; exit postponed to prevent double-sell.")
+                        return False
+                    pos.sl_order = None
+                # 2. market sell
+                exit_quotes = await self.broker.get_quotes([pos.instrument])
+                quote = exit_quotes.get(pos.symbol)
+                if quote is None or quote.bid is None or quote.bid <= 0:
+                    self.log("CRITICAL", "EXECUTION", "EXIT_NO_BID", f"{pos.symbol}: fresh bid unavailable; refusing blind exit submission.")
+                    return False
+                placed = await self.om.place_exit(s, now.date().isoformat(), pos.entry_ref, pos.symbol,
+                                                  pos.qty, exchange, reason, quote.bid,
+                                                  tick=pos.instrument.tick_size)
+                if placed is None:
+                    self.log("CRITICAL", "EXECUTION", "EXIT_REJECTED", f"{pos.symbol}: exit order rejected ({reason}); will retry.")
+                    await self._notify(f"TradeBot: EXIT FAILED for {pos.symbol} ({reason}) - retrying")
+                    await self._restore_sl(s, now, pos, exchange)
+                    return False
+                price = None
+                for _ in range(10):
+                    info = await self.om.sync_order(s, placed, now)
+                    if info.status == BrokerOrderStatus.COMPLETE:
+                        price = info.average_price or pos.last_ltp
+                        break
+                    if info.status in (BrokerOrderStatus.REJECTED, BrokerOrderStatus.CANCELLED, BrokerOrderStatus.UNKNOWN):
+                        break
+                    await self.clock.sleep(0.5)
+                if price is None:
+                    # First stop the still-working exit. Never submit a replacement while its status is uncertain.
+                    cancel_ok = await self.om.cancel(s, placed)
+                    terminal = await self.om.sync_order(s, placed, now)
+                    if not cancel_ok or terminal.status not in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.COMPLETE, BrokerOrderStatus.REJECTED):
+                        self.log("CRITICAL", "EXECUTION", "EXIT_UNCONFIRMED", f"{pos.symbol}: exit cancellation/status unconfirmed; position remains locked.")
+                        return False
+                    # The exit may have partially filled before cancellation. Persist the
+                    # newly reported cumulative fill exactly once before reconciling residuals.
+                    cumulative_qty, cumulative_avg = await FillRepository.cumulative_for_order(s, placed.db_id)
+                    if cumulative_qty > 0 and cumulative_avg > 0:
+                        account_key = (
+                            getattr(self.settings, "ANGELONE_CLIENT_ID", "")
+                            or getattr(self.settings, "KITE_USER_ID", "")
+                            or "paper-account"
+                        )
+                        prior_qty, prior_value = await PositionRepository.exit_allocation_basis(
+                            s, pos.db_id, self.settings.BROKER_TYPE, account_key, placed.broker_order_id)
+                        delta_qty = max(0, cumulative_qty - prior_qty)
+                        existing_local_qty = pos.qty
+                        expected_after_fill = existing_local_qty - delta_qty
+                        if expected_after_fill < 0:
+                            self.ctx.untracked_position = True
+                            self.log("CRITICAL", "EXECUTION", "EXIT_OVERFILL",
+                                     f"{pos.symbol}: reported exit fill {cumulative_qty} exceeds local quantity {existing_local_qty}; manual reconciliation required.")
+                            return False
+                        delta_price = ((Decimal(cumulative_qty) * Decimal(cumulative_avg) - prior_value)
+                                       / Decimal(delta_qty)) if delta_qty else Decimal("0")
+                        position_row = await s.get(Position, pos.db_id)
+                        initial_qty = int((position_row.initial_quantity if position_row else None) or pos.qty)
+                        fee = (partial_exit_charges(
+                            pos.entry_price, delta_price, delta_qty, initial_qty,
+                            self.settings.paper_engine, first_fill_for_exit_order=(prior_qty == 0),
+                        ).total if delta_qty else Decimal("0"))
+                        applied = await PositionRepository.apply_exit_cumulative(
+                            s, pos.db_id, self.settings.BROKER_TYPE, account_key,
+                            placed.broker_order_id, cumulative_qty, cumulative_avg,
+                            now, fee,
+                        )
+                        if applied:
+                            # Keep in-memory risk quantity aligned with the durable ledger
+                            # even if the following broker position query is unavailable.
+                            pos.qty -= applied
+                            self.log("WARNING", "EXECUTION", "PARTIAL_EXIT_ALLOCATED",
+                                     f"{pos.symbol}: allocated {applied} exit units @ {delta_price}; fees {fee}.")
+                    try:
+                        broker_positions = await self.broker.get_positions()
+                    except Exception as exc:
+                        self.log("CRITICAL", "EXECUTION", "BROKER_POSITION_UNAVAILABLE", f"Cannot confirm residual quantity: {exc}")
+                        return False
+                    matching_rows = [bp for bp in broker_positions
+                                     if bp.tradingsymbol.upper() == pos.symbol.upper()
+                                     and bp.exchange.upper() == exchange.upper()]
+                    residual = sum(int(bp.quantity) for bp in matching_rows)
+                    expected_residual = pos.qty
+                    if residual != expected_residual:
+                        self.ctx.untracked_position = True
+                        self.log("CRITICAL", "EXECUTION", "EXIT_FILL_POSITION_MISMATCH",
+                                 f"{pos.symbol}: broker residual={residual}, expected from fills={expected_residual}; protection changes blocked pending reconciliation.")
+                        return False
+                    if residual < 0:
+                        self.log("CRITICAL", "EXECUTION", "POSITION_SIGN_MISMATCH", f"Unexpected short broker quantity {residual} for {pos.symbol}; manual reconciliation required.")
+                        return False
+                    if residual == 0:
+                        pos.qty = 0
+                        await self._finalize_exit(now, terminal.average_price or cumulative_avg or pos.last_ltp, reason, pos)
+                        return True
+                    pos.qty = residual
+                    self.log("CRITICAL", "EXECUTION", "EXIT_RESIDUAL", f"{pos.symbol}: broker confirms {residual} residual units; restoring protection.")
+                    await self._restore_sl(s, now, pos, exchange)
+                    return False
+            await self._finalize_exit(now, price, reason, pos)
+            return True
+        finally:
+            if pos is not None:
+                pos.exiting = False
+
+    async def _restore_sl(self, s, now: datetime, pos: ActivePosition, exchange: str) -> None:
+        if pos.sl_order is not None:
+            return
+        # Check broker order book immediately before replacement to close the race between
+        # restart reconciliation and protection restoration. An API failure is fail-closed.
+        try:
+            broker_orders = await self.broker.get_order_book()
+        except Exception as exc:
+            self.log("CRITICAL", "RISK", "SL_RECOVERY_ORDERBOOK_UNKNOWN",
+                     f"{pos.symbol}: cannot verify existing broker SL; replacement suppressed: {exc}")
+            self.ctx.untracked_position = True
+            return
+        active = [o for o in broker_orders if o.tradingsymbol == pos.symbol and o.exchange == exchange
+                  and o.transaction_type.value == "SELL" and o.trigger_price is not None
+                  and o.status in (BrokerOrderStatus.OPEN, BrokerOrderStatus.TRIGGER_PENDING,
+                                   BrokerOrderStatus.PARTIALLY_FILLED, BrokerOrderStatus.UNKNOWN)]
+        if len(active) > 1:
+            self.log("CRITICAL", "RISK", "DUPLICATE_BROKER_SL",
+                     f"{pos.symbol}: multiple active protective orders found {[o.order_id for o in active]}; manual intervention required.")
+            self.ctx.untracked_position = True
+            return
+        if active:
+            self.log("WARNING", "RISK", "EXISTING_BROKER_SL_NOT_LINKED",
+                     f"{pos.symbol}: active broker order {active[0].order_id} exists but is not linked to SQL; refusing duplicate placement.")
+            self.ctx.untracked_position = True
+            return
+        pos.sl_order = await self.om.place_exchange_stop_loss(
+            s, now.date().isoformat(), pos.entry_ref, pos.symbol, pos.qty,
+            pos.risk.current_stop_loss, exchange, tick=pos.instrument.tick_size)
+        if pos.sl_order is None:
+            self.ctx.untracked_position = True
+
+    async def _finalize_exit(self, now: datetime, price: Decimal, reason: str,
+                             position: Optional[ActivePosition] = None) -> None:
+        ctx, pos = self.ctx, (position or self.ctx.position)
+        price = D(price)
+        gross = (price - pos.entry_price) * pos.qty
+        charges = round_trip_charges(pos.entry_price, price, pos.qty, self.settings.paper_engine).total
+        async with self.session_factory() as s:
+            await PositionRepository.close_position(s, pos.db_id, price, now, reason, gross, charges)
+        ctx.positions.pop(pos.db_id, None)
+        if not ctx.positions:
+            self.guard.on_position_closed(now)
+            if self.selector:
+                self.selector.on_trade_closed(now)
+            target = BotState.AUTO_SQUAREOFF if reason in ("AUTO_SQUAREOFF", "KILL_SWITCH") else BotState.POSITION_CLOSED
+            if self.fsm.current_state == BotState.POSITION_ACTIVE:
+                self.fsm.transition_to(target, reason=reason)
+            if self.guard.more_trades_allowed and self.selector and now.time() <= _t(self.arbiter.window_end) \
+                    and self.fsm.current_state == BotState.POSITION_CLOSED:
+                self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="More trades allowed today")
+            elif self.fsm.current_state in (BotState.POSITION_CLOSED, BotState.AUTO_SQUAREOFF):
+                self.fsm.transition_to(BotState.MONITORING_EOD, reason="No more entries today")
+        net = gross - charges
+        self.log("INFO", "EXECUTION", reason, f"{pos.symbol} closed @ {price} | gross {gross:.2f} | charges {charges} | net {net:.2f}")
+        await self._notify(f"TradeBot: EXIT {pos.symbol} @ {price} ({reason}) net {net:.2f}")
+
+    # =================================================================== operator controls
+    async def pause(self) -> None:
+        async with self._lock:
+            self.paused = True
+            self.log("WARNING", "CONTROL", "BOT_PAUSED", "Entry evaluation paused by operator; open positions stay managed.")
+            await self._publish()
+
+    async def resume(self) -> bool:
+        async with self._lock:
+            if self.killed:
+                return False
+            self.paused = False
+            self.log("INFO", "CONTROL", "BOT_RESUMED", "Entry evaluation resumed by operator.")
+            await self._publish()
+            return True
+
+    async def manual_square_off(self) -> Dict[str, Any]:
+        async with self._lock:
+            if not self.ctx or not self.ctx.positions:
+                return {"status": "NOOP", "message": "No active positions to square off."}
+            now = self.clock.now()
+            symbols = [pos.symbol for pos in self.ctx.positions.values()]
+            outcomes = []
+            for pos in list(self.ctx.positions.values()):
+                pos.last_exit_attempt = None
+                outcomes.append(await self._exit(now, "MANUAL_SQUARE_OFF", pos))
+            await self._publish()
+            ok = all(outcomes) and not self.ctx.positions
+            return {"status": "SUCCESS" if ok else "FAILED",
+                    "message": f"All positions squared off: {', '.join(symbols)}." if ok
+                    else f"Some positions remain open: {', '.join(p.symbol for p in self.ctx.positions.values())}. Check broker reconciliation."}
+
+    async def _cancel_pending_for_kill(self, now: datetime) -> bool:
+        """Cancel an entry without dropping local ownership until broker confirms terminal state."""
+        ctx = self.ctx
+        if not ctx or not ctx.pending:
+            return True
+        pend = ctx.pending
+        async with self.session_factory() as s:
+            cancelled = await self.om.cancel(s, pend.placed)
+            info = await self.om.sync_order(s, pend.placed, now)
+            if info.status == BrokerOrderStatus.COMPLETE or (info.status == BrokerOrderStatus.PARTIALLY_FILLED and info.filled_qty > 0):
+                # A fill can race with cancellation. For partial fills cancel the remainder first.
+                if info.status == BrokerOrderStatus.PARTIALLY_FILLED:
+                    if not cancelled:
+                        return False
+                    info = await self.om.sync_order(s, pend.placed, now)
+                    if info.status not in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.COMPLETE):
+                        return False
+                await self._open_position(s, now, pend, info.average_price, info.filled_qty)
+                return False
+            if cancelled and info.status == BrokerOrderStatus.CANCELLED:
+                ctx.pending = None
+                self.guard.on_entry_unfilled()
+                self.log("CRITICAL", "CONTROL", "KILL_ENTRY_CANCELLED", f"Entry {pend.placed.broker_order_id} cancelled and confirmed.")
+                return True
+            if info.status in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
+                ctx.pending = None
+                self.guard.on_entry_unfilled()
+                return True
+            self.log("CRITICAL", "CONTROL", "KILL_ENTRY_UNCONFIRMED",
+                     f"Entry {pend.placed.broker_order_id} remains broker-unconfirmed; retaining tracking and retrying.")
+            return False
+
+    async def kill_switch(self, reason: str) -> Dict[str, Any]:
+        async with self._lock:
+            now = self.clock.now()
+            self.killed = self.paused = True
+            actions: List[str] = []
+            if self.ctx and self.ctx.pending:
+                if await self._cancel_pending_for_kill(now):
+                    actions.append("pending entry cancellation confirmed")
+                else:
+                    actions.append("pending entry still broker-unconfirmed; tracking retained")
+            if self.ctx and self.ctx.positions:
+                outcomes = []
+                for open_position in list(self.ctx.positions.values()):
+                    open_position.last_exit_attempt = None
+                    outcomes.append(await self._exit(now, "KILL_SWITCH", open_position))
+                actions.append("all positions squared off" if all(outcomes) and not self.ctx.positions
+                               else f"{len(self.ctx.positions)} POSITION(S) STILL OPEN - retrying every 5s")
+            if self.fsm.current_state != BotState.EMERGENCY_STOP:
+                self.fsm.transition_to(BotState.EMERGENCY_STOP, reason=reason)
+            async with self.session_factory() as s:
+                s.add(KillSwitchLog(triggered_by="operator", reason=reason, actions_taken="; ".join(actions) or "nothing to close"))
+                await s.commit()
+            self.log("CRITICAL", "CONTROL", "KILL_SWITCH_ACTIVATED", f"{reason}. Actions: {'; '.join(actions) or 'none needed'}")
+            await self._notify(f"TradeBot KILL SWITCH: {reason}")
+            await self._publish()
+            still_pending = bool(self.ctx and self.ctx.pending)
+            still_open = bool(self.ctx and self.ctx.positions)
+            return {"status": "ACTIVE" if (still_pending or still_open) else "STOPPED", "actions": actions,
+                    "position_open": still_open, "entry_order_unresolved": still_pending}
+
+    async def reset_kill_switch(self) -> Dict[str, Any]:
+        async with self._lock:
+            if self.ctx and self.ctx.pending:
+                return {"status": "BLOCKED", "message": "An entry order is unresolved at the broker; reconcile/cancel it before resetting."}
+            if self.ctx and self.ctx.positions:
+                return {"status": "BLOCKED", "message": "Positions are still open; close them before resetting the kill switch."}
+            if self.ctx and self.ctx.untracked_position:
+                return {"status": "BLOCKED", "message": "An untracked broker position exists; reconcile it before resetting."}
+            self.killed = self.paused = False
+            if self.fsm.current_state == BotState.EMERGENCY_STOP:
+                self.fsm.transition_to(BotState.MONITORING_EOD, reason="Kill switch reset - no more trading today")
+            self.arbiter.seal_window()
+            self.log("INFO", "CONTROL", "KILL_SWITCH_RESET", "Kill switch cleared. The bot stays flat for the rest of today and resumes next session.")
+            await self._publish()
+            return {"status": "RESET", "message": "Kill switch cleared. No new entries today; trading resumes next session."}
+
+    # =================================================================== end of day
+    async def _eod(self, now: datetime) -> None:
+        ctx = self.ctx
+        if ctx.eod_done:
+            return
+        if ctx.pending:
+            await self._cancel_pending_for_kill(now)
+        for open_position in list(ctx.positions.values()):
+            await self._exit(now, "AUTO_SQUAREOFF", open_position)
+        if ctx.positions or ctx.pending:
+            return
+        for st in (BotState.MONITORING_EOD, BotState.ARCHIVING_AND_BACKUP, BotState.SYSTEM_IDLE):
+            if self.fsm.current_state != st and st in BotLifecycleFSM.VALID_TRANSITIONS.get(self.fsm.current_state, []):
+                self.fsm.transition_to(st, reason="End of day")
+        try:
+            path = self.sink.flush_to_disk(now.date().isoformat())
+            self.log("INFO", "DATA", "TICKS_ARCHIVED", f"Tick archive: {path}")
+        except Exception as exc:
+            self.log("ERROR", "DATA", "TICK_ARCHIVE_FAILED", str(exc))
+        logout = getattr(self.broker, "logout", None)
+        if logout:
+            await logout()
+        ctx.eod_done = True
+        self._message = "End of day complete"
+
+    # =================================================================== helpers
+    def _advance(self, target: BotState) -> None:
+        """Walk the lifecycle chain forward to `target` (handles late starts that skip phases)."""
+        chain = [BotState.WAITING_FOR_INPUT, BotState.INPUT_LOCKED, BotState.PREPARING_SESSION, BotState.CONNECTING_FEED,
+                 BotState.WAITING_MARKET_OPEN, BotState.CAPTURING_OPEN, BotState.EVALUATING_TRIGGERS]
+        cur = self.fsm.current_state
+        if cur not in chain or target not in chain:
+            return
+        for st in chain[chain.index(cur) + 1: chain.index(target) + 1]:
+            self.fsm.transition_to(st, reason=f"-> {target.value}")
+
+    def log(self, level: str, category: str, name: str, message: str) -> None:
+        getattr(logger, "error" if level in ("ERROR", "CRITICAL") else "info")(f"[{category}] {name}: {message}")
+        self._log(level, category, name, message)
+
+    async def _notify(self, text: str) -> None:
+        try:
+            await self.notifier.send_message(text)
+        except Exception as exc:
+            logger.warning("Notification failed: %s", exc)
+
+    async def _publish(self) -> None:
+        st, ctx, sel = self.state, self.ctx, self.selector
+        st["fsm_state"] = self.fsm.current_state.value
+        st["engine_health"] = self.health_snapshot()
+        st["is_paused"], st["kill_switch_active"] = self.paused, self.killed
+        st["trading_day"] = bool(ctx and ctx.trading_day)
+        st["message"] = self._message
+        st["trades_today"] = self.guard.trades_today
+        if sel and sel.spot_open is not None:
+            st["spot_open"] = float(sel.spot_open)
+            direction = sel.direction()
+            st["bias"] = direction.value
+            diff = (sel.spot_ltp or sel.spot_open) - sel.spot_open
+            st["bias_rationale"] = f"Spot {sel.spot_ltp} vs open {sel.spot_open} ({'+' if diff >= 0 else ''}{diff} pts) -> {direction.value}"
+            st["pool"] = sel.snapshot()
+        positions = list(ctx.positions.values()) if ctx else []
+        position_payloads = []
+        for pos in positions:
+            ltp = pos.last_ltp or pos.entry_price
+            position_payloads.append({
+                "id": pos.db_id, "symbol": pos.symbol, "quantity": pos.qty,
+                "original_quantity": int(pos.initial_qty or pos.qty),
+                "residual_quantity": pos.qty,
+                "pending_exit_quantity": pos.qty if pos.exiting else 0,
+                "protective_stop_loss_status": "PENDING" if pos.sl_order is None else "SUBMITTED",
+                "reconciliation_status": self._reconciliation_status,
+                "entry_price": float(pos.entry_price),
+                "current_sl": float(pos.risk.current_stop_loss), "target": float(pos.risk.target_price),
+                "highest_ltp": float(pos.risk.highest_ltp_seen), "trailing_active": pos.risk.is_trailing_active,
+                "ltp": float(ltp), "unrealized_pnl": float((ltp - pos.entry_price) * pos.qty),
+                "entry_time": pos.entry_time.strftime("%H:%M:%S"), "status": "OPEN",
+            })
+        st["positions"] = position_payloads
+        # Backward-compatible field for older dashboard versions; consumers should migrate to positions.
+        st["position"] = position_payloads[0] if position_payloads else None
+        if self.broadcast:
+            try:
+                await self.broadcast()
+            except Exception:
+                pass

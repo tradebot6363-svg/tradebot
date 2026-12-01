@@ -1,0 +1,61 @@
+{
+  "ce": [
+    {
+      "offset_points": 50,
+      "average": null,
+      "enabled": true,
+      "strike": null,
+      "symbol": null,
+      "resolved": false
+    },
+    {
+      "offset_points": 100,
+      "average": null,
+      "enabled": true,
+      "strike": null,
+      "symbol": null,
+      "resolved": false
+    },
+    {
+      "offset_points": 250,
+      "average": null,
+      "enabled": true,
+      "strike": null,
+      "symbol": null,
+      "resolved": false
+    }
+  ],
+  "pe": [
+    {
+      "offset_points": -50,
+      "average": null,
+      "enabled": true,
+      "strike": null,
+      "symbol": null,
+      "resolved": false
+    },
+    {
+      "offset_points": -100,
+      "average": null,
+      "enabled": true,
+      "strike": null,
+      "symbol": null,
+      "resolved": false
+    },
+    {
+      "offset_points": -250,
+      "average": null,
+      "enabled": true,
+      "strike": null,
+      "symbol": null,
+      "resolved": false
+    }
+  ],
+  "ce_default_average": 350.0,
+  "pe_default_average": 320.0,
+  "direction_deadband_points": 0.0,
+  "opposite_action": "SKIP",
+  "confirm_ticks": 2,
+  "dual_confirmation": true,
+  "strike_step": 50
+}

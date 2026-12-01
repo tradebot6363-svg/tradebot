@@ -1,0 +1,72 @@
+import React from 'react';
+import { Award } from 'lucide-react';
+import type { PoolRow, PoolSnapshot } from '../types';
+
+interface Props {
+  pool: PoolSnapshot | null | undefined;
+  message?: string;
+}
+
+const Flag: React.FC<{ ok: boolean }> = ({ ok }) => (
+  <span className={ok ? 'text-emerald-400 font-bold' : 'text-slate-600'}>{ok ? 'YES' : 'no'}</span>
+);
+
+const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string }> = ({ title, rows, tone }) => (
+  <div className={`bg-[#0c111c] rounded-2xl p-5 shadow-xl border ${rows.some(r => r.is_winner) ? 'border-emerald-500/60 ring-1 ring-emerald-500/30' : 'border-slate-800'}`}>
+    <div className="flex items-center gap-2.5 border-b border-slate-800/80 pb-3 mb-3">
+      <span className={`w-3 h-3 rounded-full ${tone}`}></span>
+      <h2 className="text-sm font-bold uppercase tracking-wider text-white">{title}</h2>
+    </div>
+    <div className="overflow-x-auto">
+      <table className="w-full text-xs mono">
+        <thead>
+          <tr className="text-slate-500 text-left">
+            <th className="py-1 pr-2">Strike</th><th className="pr-2">Open</th><th className="pr-2">LTP</th>
+            <th className="pr-2">Avg</th><th className="pr-2">Open vs Avg</th><th className="pr-2">LTP vs Avg</th>
+            <th className="pr-2">Ticks</th><th className="pr-2">Opposite ticks</th><th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={i} className={`border-t border-slate-800/60 ${r.enabled ? 'text-slate-200' : 'text-slate-600'}`}>
+              <td className="py-1.5 pr-2 font-bold">{r.strike ?? '--'}{r.offset_points >= 0 ? ' (+' : ' ('}{r.offset_points})</td>
+              <td className="pr-2">{r.open?.toFixed(2) ?? '--'}</td>
+              <td className="pr-2">{r.ltp?.toFixed(2) ?? '--'}</td>
+              <td className="pr-2">{r.average?.toFixed(2) ?? '--'}</td>
+              <td className="pr-2"><Flag ok={r.cond1_open_vs_avg} /></td>
+              <td className="pr-2"><Flag ok={r.cond2_ltp_vs_avg} /></td>
+              <td className="pr-2">{r.confirmations}/{r.required_confirmations}</td>
+              <td className="pr-2">{r.dual_confirmations}/{r.required_confirmations}{r.dual_confirmed ? ' ✓' : ''}</td>
+              <td className="flex items-center gap-1">{r.is_winner && <Award className="w-3.5 h-3.5 text-emerald-300" />}{r.status}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </div>
+);
+
+export const ConditionMatrix: React.FC<Props> = ({ pool, message }) => {
+  if (!pool) {
+    return (
+      <div className="bg-[#0c111c] border border-slate-800 rounded-2xl p-6 text-sm text-slate-400">
+        Strike pool is built when the market open is captured at 09:15.{message ? ` Status: ${message}` : ''}
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      <div className="text-xs text-slate-400 mono">
+        Open {pool.spot_open ?? '--'} | Spot {pool.spot_ltp ?? '--'} | Direction {pool.direction} | Trades {pool.trades_today}/{pool.max_trades_per_day} | Guard {pool.guard_state}
+      </div>
+      <div className="text-xs text-slate-400">
+        Matrix: the direction-aligned option must be Open &gt; Avg and LTP &gt; Avg; an opposite-side option must be Open &lt; Avg and LTP &lt; Avg.
+        Both legs require consecutive confirming ticks.
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <Side title="CALL (CE) strike pool" rows={pool.ce} tone="bg-emerald-400" />
+        <Side title="PUT (PE) strike pool" rows={pool.pe} tone="bg-rose-400" />
+      </div>
+    </div>
+  );
+};

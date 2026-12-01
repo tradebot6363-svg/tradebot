@@ -1,0 +1,15 @@
+# secrets and runtime
+.env
+.env.*
+!.env.example
+backend/data/*.db*
+backend/data/ticks/
+backend/data/angel_instruments_cache.json
+backend/logs/
+backend/.venv/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+pytest_out.txt

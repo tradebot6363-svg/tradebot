@@ -1,0 +1,175 @@
+import { apiFetch } from '../lib/api';
+import React from 'react';
+import { Zap, ShieldCheck, PauseCircle, XCircle, AlertOctagon, Wifi, WifiOff, Sun, Moon, PlayCircle } from 'lucide-react';
+import type { TelemetryState } from '../types';
+
+interface HeaderProps {
+  state: TelemetryState | null;
+  isConnected: boolean;
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+  onRefresh: () => void;
+}
+
+export const Header: React.FC<HeaderProps> = ({ state, isConnected, theme, onToggleTheme, onRefresh }) => {
+  const isPaused = state?.is_paused ?? false;
+  const isKillSwitch = state?.kill_switch_active ?? false;
+  const fsmState = state?.fsm_state ?? 'WAITING_MARKET_OPEN';
+  const brokerName = state?.broker_name ?? 'ANGELONE';
+  const tradeMode = state?.trade_mode ?? 'PAPER';
+  const health = state?.engine_health;
+  const tradingLocked = Boolean(health && health.trading_ready === false);
+  const tradingLockReason = health?.reconciliation === 'LEASE_LOST'
+    ? 'LEASE LOST'
+    : tradingLocked ? 'TRADING LOCKED' : 'TRADING READY';
+
+  const handleTogglePause = async () => {
+    const endpoint = isPaused ? '/api/control/resume' : '/api/control/pause';
+    try {
+      const res = await apiFetch(endpoint, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || data.message || `Request failed (${res.status})`);
+      if (data.status === 'BLOCKED') throw new Error(data.message || 'Resume blocked by safety interlock.');
+      onRefresh();
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Control request failed.');
+    }
+  };
+
+  const handleManualSquareOff = async () => {
+    if (confirm('Square off active position at market immediately?')) {
+      try {
+        const res = await apiFetch('/api/control/square-off', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || data.message || `Request failed (${res.status})`);
+        alert(data.message || `Square-off status: ${data.status}`);
+        onRefresh();
+      } catch (error) {
+        alert(error instanceof Error ? error.message : 'Square-off request failed.');
+      }
+    }
+  };
+
+  const handleKillSwitch = async () => {
+    if (confirm('🛑 EMERGENCY KILL SWITCH: Are you sure? All orders will cancel and open positions will be squared off instantly.')) {
+      try {
+        const res = await apiFetch('/api/control/kill-switch', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || data.message || `Request failed (${res.status})`);
+        const actions = Array.isArray(data.actions) ? data.actions.join('\n') : 'No actions reported.';
+        alert(`Kill switch: ${data.status}\n${actions}${data.entry_order_unresolved ? '\nEntry order remains unresolved.' : ''}${data.position_open ? '\nPosition remains open.' : ''}`);
+        onRefresh();
+      } catch (error) {
+        alert(error instanceof Error ? error.message : 'Kill-switch request failed.');
+      }
+    }
+  };
+
+  const handleResetKillSwitch = async () => {
+    if (confirm('Reset emergency kill switch and restore standby?')) {
+      try {
+        const res = await apiFetch('/api/control/reset-kill-switch', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || data.message || `Request failed (${res.status})`);
+        alert(data.message || `Reset status: ${data.status}`);
+        onRefresh();
+      } catch (error) {
+        alert(error instanceof Error ? error.message : 'Kill-switch reset failed.');
+      }
+    }
+  };
+
+  return (
+    <header className="dashboard-header border-b border-slate-800/80 bg-[#0c111c]/95 backdrop-blur sticky top-0 z-50 px-5 py-3 shadow-lg">
+      <div className="dashboard-header-content max-w-[1700px] mx-auto flex flex-wrap items-center justify-between gap-4">
+        
+        {/* Brand & Market Session */}
+        <div className="dashboard-header-info flex items-center gap-4">
+          {/* Engine Status Pills */}
+          <div className="dashboard-status-list flex items-center gap-2 text-xs flex-wrap">
+            <div className={`px-2.5 py-1 rounded-md border font-bold flex items-center gap-1.5 mono ${
+              isKillSwitch 
+                ? 'bg-rose-500/20 border-rose-500/40 text-rose-400' 
+                : isPaused
+                ? 'bg-amber-500/20 border-amber-500/40 text-amber-400'
+                : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+            }`}>
+              <span className={`w-2 h-2 rounded-full ${isKillSwitch ? 'bg-rose-400' : isPaused ? 'bg-amber-400' : 'bg-emerald-400 animate-pulse-subtle'}`}></span>
+              <span>{fsmState}</span>
+            </div>
+
+            <div className="px-2.5 py-1 rounded-md bg-slate-900 border border-slate-700/60 text-slate-300 font-semibold flex items-center gap-1.5 mono">
+              <ShieldCheck className="w-3.5 h-3.5 text-blue-400" />
+              <span>{brokerName.toUpperCase()} (SMARTAPI)</span>
+            </div>
+
+            <div className={`px-2.5 py-1 rounded-md border font-bold mono ${
+              tradeMode === 'LIVE' ? 'bg-rose-500/15 border-rose-500/30 text-rose-400' : 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+            }`}>
+              <span>{tradeMode === 'LIVE' ? 'LIVE MODE' : 'PAPER MODE'}</span>
+            </div>
+
+            <div className={`px-2.5 py-1 rounded-md border font-bold mono ${
+              tradingLocked ? 'bg-rose-500/15 border-rose-500/30 text-rose-400' : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+            }`}>
+              <span>{tradingLockReason}</span>
+            </div>
+
+            <div className="px-2 py-1 rounded-md bg-slate-900 border border-slate-800 text-slate-400 flex items-center gap-1 mono text-[11px]">
+              {isConnected ? <Wifi className="w-3 h-3 text-emerald-400" /> : <WifiOff className="w-3 h-3 text-rose-400" />}
+              <span>{isConnected ? 'WS LIVE' : 'CONNECTING'}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Action Controls */}
+        <div className="dashboard-header-actions flex items-center gap-2">
+          <button
+            onClick={onToggleTheme}
+            aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}
+            aria-pressed={theme === 'dark'}
+            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition"
+          >
+            {theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+            <span>{theme === 'light' ? 'Dark theme' : 'Light theme'}</span>
+          </button>
+
+          {isKillSwitch ? (
+            <button
+              onClick={handleResetKillSwitch}
+              className="dashboard-reset-button px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 transition active:scale-95 shadow-lg shadow-emerald-900/30"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span>Reset Kill Switch</span>
+            </button>
+          ) : null}
+
+          <button
+            onClick={handleTogglePause}
+            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
+          >
+            {isPaused ? <PlayCircle className="w-3.5 h-3.5 text-emerald-400" /> : <PauseCircle className="w-3.5 h-3.5 text-amber-400" />}
+            <span>{isPaused ? 'Resume Bot' : 'Pause Bot'}</span>
+          </button>
+
+          <button
+            onClick={handleManualSquareOff}
+            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
+          >
+            <XCircle className="w-3.5 h-3.5 text-orange-400" />
+            <span>Square Off</span>
+          </button>
+
+          <button
+            onClick={handleKillSwitch}
+            className="dashboard-kill-button px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-lg shadow-rose-900/40 transition active:scale-95"
+          >
+            <AlertOctagon className="w-3.5 h-3.5" />
+            <span>KILL SWITCH</span>
+          </button>
+        </div>
+
+      </div>
+    </header>
+  );
+};
