@@ -1,24 +1,13 @@
-databases:
-  - name: tradebot-postgres
-    plan: starter
-    region: singapore
-    databaseName: tradebot
-    user: tradebot
-
 services:
   - type: web
     name: tradebot
     runtime: docker
-    plan: starter
+    plan: free
     region: singapore
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /api/health/ready
     autoDeploy: false
-    disk:
-      name: tradebot-data
-      mountPath: /var/data
-      sizeGB: 10
     envVars:
       - key: APP_ENV
         value: production
@@ -29,9 +18,7 @@ services:
       - key: HOST
         value: 0.0.0.0
       - key: DATABASE_URL
-        fromDatabase:
-          name: tradebot-postgres
-          property: connectionString
+        sync: false
       - key: API_SECRET_KEY
         generateValue: true
       - key: SESSION_SECRET_KEY

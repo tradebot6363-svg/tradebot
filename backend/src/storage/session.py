@@ -30,9 +30,13 @@ def prepare_async_engine_target(database_url: str) -> tuple[str, dict]:
     connect_args: dict = {}
     remaining: list[tuple[str, str]] = []
     for key, value in params:
-        if key.lower() == "sslmode":
+        lowered = key.lower()
+        if lowered == "sslmode":
             if value:
                 connect_args["ssl"] = value
+        elif lowered == "channel_binding":
+            # libpq/psycopg2 (Alembic) accepts channel_binding, while asyncpg.connect rejects it.
+            continue
         else:
             remaining.append((key, value))
     clean_url = urlunsplit(parsed._replace(query=urlencode(remaining)))

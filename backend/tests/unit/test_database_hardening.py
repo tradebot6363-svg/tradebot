@@ -40,7 +40,7 @@ def test_prepare_async_engine_target_translates_sslmode():
     from src.storage.session import prepare_async_engine_target
 
     url, kwargs = prepare_async_engine_target(
-        "postgresql+asyncpg://user:pass@host:5432/tradebot?sslmode=require&application_name=tb"
+        "postgresql+asyncpg://user:pass@host:5432/tradebot?sslmode=require&channel_binding=require&application_name=tb"
     )
     assert url == "postgresql+asyncpg://user:pass@host:5432/tradebot?application_name=tb"
     assert kwargs == {"ssl": "require"}
