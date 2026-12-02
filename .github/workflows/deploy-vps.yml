@@ -1,0 +1,65 @@
+name: Deploy TradeBot to VPS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-vps
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build React frontend
+        working-directory: frontend
+        run: |
+          corepack enable
+          corepack pnpm install --frozen-lockfile
+          corepack pnpm build
+
+      - name: Configure SSH for VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts
+
+      - name: Upload frontend bundle and redeploy on VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          ssh -i ~/.ssh/id_deploy -p "$VPS_PORT" "root@${VPS_HOST}" "mkdir -p /opt/tradebot/app/frontend_prebuilt && rm -rf /opt/tradebot/app/frontend_prebuilt/*"
+          scp -i ~/.ssh/id_deploy -P "$VPS_PORT" -r frontend/dist/* "root@${VPS_HOST}:/opt/tradebot/app/frontend_prebuilt/"
+          ssh -i ~/.ssh/id_deploy -p "$VPS_PORT" "root@${VPS_HOST}" '
+            set -e
+            /opt/tradebot/update.sh
+            for i in $(seq 1 15); do
+              if curl -sf http://127.0.0.1:8000/api/health/ready; then
+                echo ""
+                echo "Deploy healthy!"
+                exit 0
+              fi
+              sleep 2
+            done
+            docker logs --tail 50 tradebot
+            exit 1
+          '
