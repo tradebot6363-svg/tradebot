@@ -3,6 +3,7 @@ Local broker connection diagnostics.
 Never returns credentials, tokens, PINs, or TOTP values to the browser.
 The test performs authentication + a read-only market-data probe; it never places an order.
 """
+import asyncio
 import logging
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
@@ -49,6 +50,7 @@ async def test_connection():
     if not state["credentials_configured"]:
         missing = [k for k, v in state["credential_fields"].items() if not v]
         raise HTTPException(status_code=400, detail="Complete these local .env settings first: " + ", ".join(missing))
+    broker = None
     try:
         from src.brokers.angelone.adapter import AngelOneBrokerAdapter
         from src.data.index_spot import spot_instrument
@@ -63,8 +65,14 @@ async def test_connection():
         spot = spot_instrument("NIFTY", "angel")
         if spot is None:
             raise HTTPException(status_code=500, detail="NIFTY spot instrument configuration is unavailable.")
-        quotes = await broker.get_quotes([spot])
-        quote = quotes.get(spot.tradingsymbol)
+        quote = None
+        for attempt in range(12):
+            quotes = await broker.get_quotes([spot])
+            quote = quotes.get(spot.tradingsymbol)
+            if quote is not None:
+                break
+            if attempt < 11:
+                await asyncio.sleep(0.25)
         if quote is None:
             raise HTTPException(status_code=502, detail="Authentication succeeded, but the NIFTY quote probe failed. Check market hours, subscription and broker data permissions.")
         return {
@@ -83,6 +91,11 @@ async def test_connection():
     except Exception as exc:
         logger.exception("Angel One connection diagnostic failed")
         raise HTTPException(status_code=502, detail=f"Connection test failed ({type(exc).__name__}). Check server logs; sensitive broker details are not returned.") from exc
+    finally:
+        # Close only the probe's temporary stream; never terminateSession (which can log out the live engine).
+        stream = getattr(broker, "_market_stream", None) if broker is not None else None
+        if stream is not None:
+            stream.close()
 
 
 @router.get("/market-data-status")

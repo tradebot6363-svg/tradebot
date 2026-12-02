@@ -64,3 +64,53 @@ def test_angelone_place_order_validation():
         res = e.value
         assert res.status == BrokerOrderStatus.REJECTED
         assert "not initialised" in res.message.lower()
+
+
+def test_broker_test_connection_waits_for_first_tick_and_closes_stream(monkeypatch):
+    from src.api.routes import broker as broker_routes
+    from src.brokers.models import Quote
+    from config.settings import global_settings
+
+    closed = {"count": 0}
+    calls = {"quotes": 0}
+
+    class FakeStream:
+        def close(self):
+            closed["count"] += 1
+
+    class FakeAdapter:
+        def __init__(self, **_kw):
+            self._market_stream = FakeStream()
+
+        async def authenticate(self):
+            return True
+
+        async def get_quotes(self, instruments):
+            calls["quotes"] += 1
+            if calls["quotes"] < 3:
+                return {}
+            inst = list(instruments)[0]
+            return {inst.tradingsymbol: Quote(symbol=inst.tradingsymbol, ltp=Decimal("25123.45"))}
+
+    monkeypatch.setattr(global_settings, "BROKER_TYPE", "ANGELONE")
+    monkeypatch.setattr(global_settings, "ANGELONE_API_KEY", "k")
+    monkeypatch.setattr(global_settings, "ANGELONE_CLIENT_ID", "c")
+    monkeypatch.setattr(global_settings, "ANGELONE_PASSWORD", "p")
+    monkeypatch.setattr(global_settings, "ANGELONE_TOTP_SECRET", "JBSWY3DPEHPK3PXP")
+    monkeypatch.setattr("src.brokers.angelone.adapter.AngelOneBrokerAdapter", FakeAdapter)
+
+    async def fast_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(broker_routes.asyncio, "sleep", fast_sleep)
+
+    coro = broker_routes.test_connection()
+    try:
+        while True:
+            coro.send(None)
+    except StopIteration as exc:
+        result = exc.value
+    assert result["status"] == "CONNECTED"
+    assert result["ltp"] == "25123.45"
+    assert calls["quotes"] == 3
+    assert closed["count"] == 1
