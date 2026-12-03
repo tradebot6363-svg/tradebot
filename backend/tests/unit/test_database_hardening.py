@@ -58,3 +58,18 @@ def test_alembic_get_url_uses_psycopg_for_postgresql():
     assert 'url.replace("postgresql+asyncpg", "postgresql+psycopg")' in text
 
 
+def test_alembic_widens_market_open_and_expiry_columns(tmp_path):
+    db = tmp_path / "widen.db"
+    os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{db.as_posix()}"
+    global_settings.DATABASE_URL = f"sqlite+aiosqlite:///{db.as_posix()}"
+    backend = Path(__file__).resolve().parents[2]
+    cfg = Config(str(backend / "alembic.ini"))
+    command.upgrade(cfg, "head")
+    engine = create_engine(f"sqlite:///{db.as_posix()}")
+    insp = inspect(engine)
+    mop_cols = {c["name"]: c for c in insp.get_columns("market_open_prices")}
+    pos_cols = {c["name"]: c for c in insp.get_columns("positions")}
+    assert mop_cols["determined_bias"]["type"].length == 32
+    assert pos_cols["expiry"]["type"].length == 32
+
+

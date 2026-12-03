@@ -716,7 +716,7 @@ class TradingEngine:
                                                 self.guard.state.value == "ENTRY_PENDING", None, now)
         ctx.open_captured = True
         async with self.session_factory() as sess:
-            await MarketOpenRepository.save(sess, now.date().isoformat(), now, D(str(spot_open)), "PENDING_DIRECTION",
+            await MarketOpenRepository.save(sess, now.date().isoformat(), now, D(str(spot_open)), "PENDING",
                                             f"Session open captured at {spot_open}")
         self._advance(BotState.EVALUATING_TRIGGERS)
         self.state["spot_open"] = float(spot_open)
@@ -852,7 +852,7 @@ class TradingEngine:
             target_price=risk.target_price, highest_ltp_seen=entry, trading_mode=self.settings.TRADE_MODE,
             exchange=pend.instrument.exchange, instrument_token=pend.instrument.instrument_token,
             option_type=pend.instrument.instrument_type, strike=pend.instrument.strike,
-            expiry=pend.instrument.expiry.isoformat() if pend.instrument.expiry else None,
+            expiry=pend.instrument.expiry.date().isoformat() if hasattr(pend.instrument.expiry, "date") else (pend.instrument.expiry.isoformat() if pend.instrument.expiry else None),
             lot_size=pend.instrument.lot_size)
         self.guard.on_entry_filled()
         pos = ActivePosition(row.id, pend.instrument, qty, D(entry), now, risk, entry_ref=row.id,

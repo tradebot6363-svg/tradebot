@@ -146,7 +146,7 @@ class MarketOpenPrice(Base):
     ce_open: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     pe_open: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     
-    determined_bias: Mapped[str] = mapped_column(String(16), nullable=False)
+    determined_bias: Mapped[str] = mapped_column(String(32), nullable=False)
     bias_rationale: Mapped[str] = mapped_column(Text, nullable=False)
 
 class ConditionEvaluation(Base):
@@ -242,7 +242,7 @@ class Position(Base):
     instrument_token: Mapped[Optional[int]] = mapped_column(BigInteger)
     option_type: Mapped[Optional[str]] = mapped_column(String(2))
     strike: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 2))
-    expiry: Mapped[Optional[str]] = mapped_column(String(16))
+    expiry: Mapped[Optional[str]] = mapped_column(String(32))
     lot_size: Mapped[Optional[int]] = mapped_column(Integer)
     entry_order_id: Mapped[Optional[int]] = mapped_column(ForeignKey("orders.id"))
     exit_order_id: Mapped[Optional[int]] = mapped_column(ForeignKey("orders.id"))
