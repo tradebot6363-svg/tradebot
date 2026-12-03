@@ -203,9 +203,12 @@ async def update_settings(payload: SettingsUpdateRequest, persist_db: bool = Tru
         else:
             await save_settings()
         if engine is not None:
-            params_applied_today = await engine.apply_live_params(proposed)
-            if params_applied_today:
-                await engine.apply_strike_pool(strikes.pool_config)
+            apply_fn = getattr(engine, "apply_live_params", None)
+            if callable(apply_fn):
+                params_applied_today = await apply_fn(proposed)
+            pool_fn = getattr(engine, "apply_strike_pool", None)
+            if params_applied_today and callable(pool_fn):
+                await pool_fn(strikes.pool_config)
     except Exception as update_err:
         from src.engine.trading_engine import TriggerWindowUpdateRejected
         if isinstance(update_err, TriggerWindowUpdateRejected):
@@ -232,8 +235,8 @@ async def update_settings(payload: SettingsUpdateRequest, persist_db: bool = Tru
     locked = state_cache.get("fsm_state") in SESSION_STATES
     if params_applied_today:
         message = (
-            f"Saved as version {current_settings['version']} - applied to the active session immediately "
-            "(lots, SL, target, averages" + (", and trigger window" if window_applied_today else "") + ")."
+            f"Saved as version {current_settings['version']} - applied to the active session immediately"
+            + (" (including trigger window)." if window_applied_today else ".")
         )
     elif window_changed:
         message = (

@@ -88,6 +88,7 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
         self._feed_token: Optional[str] = None
         self._instruments_cache: List[InstrumentInfo] = []
         self._instruments_loaded_on: Optional[date] = None
+        self._instruments_exchange: Optional[str] = None
         self._symbol_token_map: Dict[str, str] = {}  # tradingsymbol -> symboltoken
         self._order_params: Dict[str, Dict] = {}     # order_id -> params used at placement (needed to modify)
         self._market_stream = None
@@ -144,10 +145,16 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
         Downloads the Angel One OpenAPI instrument master JSON and caches it.
         Falls back to a local cached copy if the download fails.
         """
-        # The master changes daily (new expiries / strikes): never serve yesterday's copy.
-        if self._instruments_cache and self._instruments_loaded_on == date.today():
+        # The master changes daily (new expiries / strikes) and differs per exchange.
+        exchange = str(exchange or "NFO").upper()
+        if (
+            self._instruments_cache
+            and self._instruments_loaded_on == date.today()
+            and self._instruments_exchange == exchange
+        ):
             return self._instruments_cache
         self._instruments_cache = []
+        self._instruments_exchange = None
         self._symbol_token_map.clear()
 
         from config.settings import BASE_DIR
@@ -229,6 +236,7 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
 
         self._instruments_cache = parsed
         self._instruments_loaded_on = date.today()
+        self._instruments_exchange = exchange
         logger.info(f"Parsed {len(parsed)} {exchange} instruments from Angel One master.")
         return self._instruments_cache
 

@@ -35,6 +35,7 @@ class KiteBrokerAdapter(IBrokerAdapter):
         self.auth = KiteAuthenticator(api_key, api_secret, user_id, password, totp_key, access_token)
         self.access_token: Optional[str] = None
         self._instruments_cache: List[InstrumentInfo] = []
+        self._instruments_exchange: Optional[str] = None
 
     async def authenticate(self) -> bool:
         token = await self.auth.get_access_token_headless()
@@ -47,7 +48,8 @@ class KiteBrokerAdapter(IBrokerAdapter):
         return False
 
     async def get_instruments(self, exchange: str = "NFO") -> List[InstrumentInfo]:
-        if self._instruments_cache:
+        exchange = str(exchange or "NFO").upper()
+        if self._instruments_cache and self._instruments_exchange == exchange:
             return self._instruments_cache
 
         try:
@@ -69,6 +71,7 @@ class KiteBrokerAdapter(IBrokerAdapter):
                     exchange=item.get("exchange", exchange)
                 ))
             self._instruments_cache = parsed
+            self._instruments_exchange = exchange
             return self._instruments_cache
         except Exception as e:
             logger.warning(f"Could not load live instruments from Kite ({e}); using cached/fallback.")

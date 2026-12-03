@@ -21,7 +21,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from datetime import datetime, date, time as dtime
 from decimal import Decimal
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
 from config.settings import AppSettings
 from src.brokers.base import IBrokerAdapter
@@ -88,6 +88,8 @@ class DayContext:
         self.instruments: List[InstrumentInfo] = []
         self.by_symbol: Dict[str, InstrumentInfo] = {}
         self.spot: Optional[InstrumentInfo] = None
+        self.prepared_exchange: Optional[str] = None
+        self.prepared_underlying: Optional[str] = None
         self.slot_insts: Dict[str, InstrumentInfo] = {}
         self.opened: set = set()
         self.broker_ready = False
@@ -261,21 +263,99 @@ class TradingEngine:
             self.state["message"] = self._message
             return session_is_open
 
+    async def _reconcile_stream(self, instruments: Iterable[InstrumentInfo]) -> None:
+        adapter = self.broker
+        reconcile = getattr(adapter, "reconcile_market_data", None)
+        if not callable(reconcile):
+            reconcile = getattr(getattr(adapter, "data_source", None), "reconcile_market_data", None)
+        if callable(reconcile):
+            await reconcile(list(instruments))
+
     async def apply_live_params(self, params: Dict[str, Any]) -> bool:
-        """Apply safe live parameter updates (lots, SL, target, default averages) while flat."""
+        """Apply live parameter updates (including exchange, underlying, strike_step, lots, SL, target, averages) while flat."""
         async with self._lock:
             ctx = self.ctx
-            if not ctx or not ctx.params or ctx.pending or ctx.positions or ctx.untracked_position:
+            if not ctx or ctx.pending or ctx.positions or ctx.untracked_position or self.guard.trades_today > 0:
                 return False
-            for key in ("lots", "stop_loss_points", "target_points", "reference_ce_avg", "reference_pe_avg"):
+
+            if not ctx.broker_ready:
+                if ctx.skip_reason and ctx.skip_reason.startswith("No spot-index definition"):
+                    ctx.skip_reason = None
+                    ctx.last_prepare_attempt = None
+                return False
+
+            if not ctx.params:
+                ctx.params = dict(self.get_params())
+
+            old_exchange = str(ctx.prepared_exchange or ctx.params.get("exchange") or "NFO").upper()
+            old_underlying = str(ctx.prepared_underlying or ctx.params.get("underlying") or "NIFTY").upper()
+            new_exchange = str(params.get("exchange") or old_exchange).upper()
+            new_underlying = str(params.get("underlying") or old_underlying).upper()
+
+            exchange_changed = new_exchange != old_exchange
+            underlying_changed = new_underlying != old_underlying
+
+            if exchange_changed or underlying_changed:
+                instruments = await self.broker.get_instruments(new_exchange)
+                if not instruments:
+                    self.log(
+                        "ERROR",
+                        "BROKER",
+                        "NO_INSTRUMENTS",
+                        f"Could not reload {new_exchange} instruments during live update; keeping {old_exchange}.",
+                    )
+                    return False
+                spot = self.broker.get_spot_instrument(new_underlying)
+                if spot is None:
+                    self.log(
+                        "ERROR",
+                        "STRATEGY",
+                        "NO_SPOT_INSTRUMENT",
+                        f"No spot-index definition for {new_underlying}; keeping {old_underlying}.",
+                    )
+                    return False
+
+                ctx.instruments = instruments
+                ctx.by_symbol = {i.tradingsymbol: i for i in instruments}
+                ctx.spot = spot
+                ctx.prepared_exchange = new_exchange
+                ctx.prepared_underlying = new_underlying
+                ctx.params["exchange"] = new_exchange
+                ctx.params["underlying"] = new_underlying
+
+                if underlying_changed:
+                    ctx.open_captured = False
+                    ctx.spot_open = None
+                    ctx.slot_insts = {}
+                    ctx.opened = set()
+                    self.selector = None
+                    self.state["spot_open"] = None
+                    self.state["spot_price"] = None
+                    self.state["bias"] = "NEUTRAL"
+                    self.state["bias_rationale"] = f"Reloading spot & market open for {new_underlying}"
+                    self.state["pool"] = None
+                    await self._reconcile_stream([spot])
+
+                self.log(
+                    "INFO",
+                    "FSM",
+                    "INSTRUMENTS_RELOADED",
+                    f"Reloaded {len(instruments)} {new_exchange} instruments live; spot = {spot.tradingsymbol}",
+                )
+
+            for key in ("lots", "stop_loss_points", "target_points", "reference_ce_avg", "reference_pe_avg", "strike_step"):
                 if key in params:
                     ctx.params[key] = params[key]
+
             self.log(
                 "INFO",
                 "STRATEGY",
                 "LIVE_PARAMS_UPDATED",
-                f"lots={ctx.params.get('lots')} sl={ctx.params.get('stop_loss_points')} target={ctx.params.get('target_points')}",
+                f"exchange={ctx.params.get('exchange')} underlying={ctx.params.get('underlying')} "
+                f"step={ctx.params.get('strike_step')} lots={ctx.params.get('lots')} "
+                f"sl={ctx.params.get('stop_loss_points')} target={ctx.params.get('target_points')}",
             )
+            await self._publish()
             return True
 
     def configure_lease(self, lease_key: str, owner_id: str, fencing_token: int) -> None:
@@ -502,6 +582,10 @@ class TradingEngine:
             ctx.instruments = instruments
             ctx.by_symbol = {i.tradingsymbol: i for i in instruments}
             ctx.spot = spot
+            ctx.prepared_exchange = str(exchange).upper()
+            ctx.prepared_underlying = str(params.get("underlying", "NIFTY")).upper()
+            if not ctx.params:
+                ctx.params = dict(params)
             await self._reconcile(now)
             self._advance(BotState.CONNECTING_FEED)
             ctx.broker_ready = True
@@ -618,13 +702,7 @@ class TradingEngine:
             # Stage the full desired subscription set (including immutable open/pending
             # contracts) and ask the adapter to reconcile it before swapping strategy state.
             desired_by_key = {(i.exchange, str(i.instrument_token)): i for i in ([ctx.spot] if ctx.spot else []) + list(new_instruments.values())}
-            desired = list(desired_by_key.values())
-            adapter = self.broker
-            reconcile = getattr(adapter, "reconcile_market_data", None)
-            if not callable(reconcile):
-                reconcile = getattr(getattr(adapter, "data_source", None), "reconcile_market_data", None)
-            if callable(reconcile):
-                await reconcile(desired)
+            await self._reconcile_stream(desired_by_key.values())
             # No await between subscription success and publishing the new selector.
             self.selector = replacement
             ctx.slot_insts = new_instruments
@@ -633,6 +711,7 @@ class TradingEngine:
             self.state["strike_pool_applied_at"] = self.clock.now().isoformat()
             self.log("INFO", "STRATEGY", "STRIKE_POOL_LIVE_APPLIED",
                      f"Revision {self.state['strike_pool_revision']} | removed={sorted(old_symbols-set(new_instruments))} | active={sorted(new_instruments)} | open/pending positions preserved={bool(ctx.positions or ctx.pending)}")
+            await self._publish()
 
     # =================================================================== market data
     def _poll_set(self) -> List[InstrumentInfo]:
