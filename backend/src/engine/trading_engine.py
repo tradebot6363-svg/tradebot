@@ -90,6 +90,7 @@ class DayContext:
         self.spot: Optional[InstrumentInfo] = None
         self.slot_insts: Dict[str, InstrumentInfo] = {}
         self.opened: set = set()
+        self.broker_ready = False
         self.prepared = False
         self.open_captured = False
         self.skip_reason: Optional[str] = None
@@ -101,6 +102,7 @@ class DayContext:
         self.untracked_position = False
         self.eod_done = False
         self.last_prepare_attempt: Optional[datetime] = None
+        self.last_quote_warn_at: Optional[datetime] = None
         self.stale_alerted = False
         self.spot_open: Optional[Decimal] = None
 
@@ -473,43 +475,48 @@ class TradingEngine:
     # =================================================================== prepare (login, instruments, reconcile)
     async def _prepare(self, now: datetime) -> None:
         ctx = self.ctx
-        if ctx.last_prepare_attempt and (now - ctx.last_prepare_attempt).total_seconds() < 30:
-            return
-        ctx.last_prepare_attempt = now
-        self._advance(BotState.PREPARING_SESSION)
-        params = dict(self.get_params())
-        self._message = "Logging in to broker"
-        if not await self.broker.authenticate():
-            self._message = "Broker login FAILED - retrying every 30s"
-            self.log("CRITICAL", "BROKER", "AUTH_FAILED", "Broker authentication failed (paper mode also needs live market-data credentials).")
-            await self._notify("TradeBot: broker authentication FAILED")
-            return
-        exchange = params.get("exchange", "NFO")
-        instruments = await self.broker.get_instruments(exchange)
-        if not instruments:
-            self._message = "Instrument master unavailable - retrying"
-            self.log("CRITICAL", "BROKER", "NO_INSTRUMENTS", f"Could not load {exchange} instruments.")
-            return
-        spot = self.broker.get_spot_instrument(params.get("underlying", "NIFTY"))
-        if spot is None:
-            ctx.skip_reason = f"No spot-index definition for {params.get('underlying')} - cannot capture market open"
-            self.log("CRITICAL", "STRATEGY", "NO_SPOT_INSTRUMENT", ctx.skip_reason)
-            return
+        if not ctx.broker_ready:
+            if ctx.last_prepare_attempt and (now - ctx.last_prepare_attempt).total_seconds() < 30:
+                return
+            ctx.last_prepare_attempt = now
+            self._advance(BotState.PREPARING_SESSION)
+            params = dict(self.get_params())
+            self._message = "Logging in to broker"
+            if not await self.broker.authenticate():
+                self._message = "Broker login FAILED - retrying every 30s"
+                self.log("CRITICAL", "BROKER", "AUTH_FAILED", "Broker authentication failed (paper mode also needs live market-data credentials).")
+                await self._notify("TradeBot: broker authentication FAILED")
+                return
+            exchange = params.get("exchange", "NFO")
+            instruments = await self.broker.get_instruments(exchange)
+            if not instruments:
+                self._message = "Instrument master unavailable - retrying"
+                self.log("CRITICAL", "BROKER", "NO_INSTRUMENTS", f"Could not load {exchange} instruments.")
+                return
+            spot = self.broker.get_spot_instrument(params.get("underlying", "NIFTY"))
+            if spot is None:
+                ctx.skip_reason = f"No spot-index definition for {params.get('underlying')} - cannot capture market open"
+                self.log("CRITICAL", "STRATEGY", "NO_SPOT_INSTRUMENT", ctx.skip_reason)
+                return
 
-        ctx.instruments = instruments
-        ctx.by_symbol = {i.tradingsymbol: i for i in instruments}
-        ctx.spot = spot
-        await self._reconcile(now)
-        self._advance(BotState.CONNECTING_FEED)
-        probe = await self.broker.get_quotes([spot])
-        if spot.tradingsymbol not in probe:
+            ctx.instruments = instruments
+            ctx.by_symbol = {i.tradingsymbol: i for i in instruments}
+            ctx.spot = spot
+            await self._reconcile(now)
+            self._advance(BotState.CONNECTING_FEED)
+            ctx.broker_ready = True
+
+        probe = await self.broker.get_quotes([ctx.spot])
+        if ctx.spot.tradingsymbol not in probe:
             self._message = "Market data not available yet - retrying"
-            self.log("WARNING", "FEED", "NO_QUOTE", "Spot quote unavailable; retrying.")
+            if not ctx.last_quote_warn_at or (now - ctx.last_quote_warn_at).total_seconds() >= 30:
+                ctx.last_quote_warn_at = now
+                self.log("WARNING", "FEED", "NO_QUOTE", "Spot quote unavailable; retrying.")
             return
         self._advance(BotState.WAITING_MARKET_OPEN)
         ctx.prepared = True
         self._message = "Session prepared"
-        self.log("INFO", "FSM", "SESSION_PREPARED", f"{len(instruments)} {exchange} instruments loaded; spot = {spot.tradingsymbol}")
+        self.log("INFO", "FSM", "SESSION_PREPARED", f"{len(ctx.instruments)} {self._exchange()} instruments loaded; spot = {ctx.spot.tradingsymbol}")
 
     async def _reconcile(self, now: datetime) -> None:
         ctx = self.ctx

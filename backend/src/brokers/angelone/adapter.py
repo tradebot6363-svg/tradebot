@@ -115,6 +115,8 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
                     self._refresh_token = None
                     return False
                 from src.brokers.angelone.market_stream import AngelOneMarketStream
+                if self._market_stream is not None:
+                    self._market_stream.close()
                 self._market_stream = AngelOneMarketStream(
                     self._jwt_token, self.api_key, self.client_id, self._feed_token
                 )
