@@ -11,6 +11,7 @@ export const ParametersView: React.FC = () => {
   const [ceAvg, setCeAvg] = useState(100);
   const [peAvg, setPeAvg] = useState(95);
   const [lots, setLots] = useState(1);
+  const [maxTradesPerDay, setMaxTradesPerDay] = useState(1);
   const [sl, setSl] = useState(20);
   const [target, setTarget] = useState(40);
   const [windowStart, setWindowStart] = useState('09:15');
@@ -36,6 +37,7 @@ export const ParametersView: React.FC = () => {
           setCeAvg(s.reference_ce_avg);
           setPeAvg(s.reference_pe_avg);
           setLots(s.lots);
+          if (s.max_trades_per_day) setMaxTradesPerDay(s.max_trades_per_day);
           setSl(s.stop_loss_points);
           setTarget(s.target_points);
           setVersion(s.version || 1);
@@ -65,6 +67,7 @@ export const ParametersView: React.FC = () => {
       reference_ce_avg: ceAvg,
       reference_pe_avg: peAvg,
       lots,
+      max_trades_per_day: maxTradesPerDay,
       stop_loss_points: sl,
       target_points: target,
       exchange,
@@ -260,7 +263,7 @@ export const ParametersView: React.FC = () => {
         </div>
 
         {/* Section 4: Lots & Risk */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5 pt-2 border-t border-slate-800/80">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-5 pt-2 border-t border-slate-800/80">
           <div>
             <label className="text-xs font-semibold text-slate-300 block mb-1.5">Lots to Trade</label>
             <input
@@ -273,6 +276,20 @@ export const ParametersView: React.FC = () => {
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
             <span className="text-[11px] text-slate-500 mt-1 block">Position sizing quantity</span>
+          </div>
+
+          <div>
+            <label className="text-xs font-semibold text-slate-300 block mb-1.5">Max Trades / Day</label>
+            <input
+              type="number"
+              min="1"
+              max="50"
+              value={maxTradesPerDay}
+              onChange={(e) => setMaxTradesPerDay(parseInt(e.target.value) || 1)}
+              required
+              className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
+            />
+            <span className="text-[11px] text-slate-500 mt-1 block">Daily entry limit (default 1; raise for testing)</span>
           </div>
 
           <div>

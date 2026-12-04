@@ -86,6 +86,9 @@ class _MultiExchangeFakeData(IBrokerAdapter):
                     )
                 )
         self.spots = {"Nifty 50": D("25000"), "Nifty Bank": D("51000")}
+        self.spot_opens = {"Nifty 50": D("25000"), "Nifty Bank": D("51000")}
+        self.opt: Dict[str, D] = {}
+        self.opt_open: Dict[str, D] = {}
         self.reconciled_batches: List[List[str]] = []
 
     async def authenticate(self) -> bool:
@@ -123,10 +126,13 @@ class _MultiExchangeFakeData(IBrokerAdapter):
         for inst in instruments:
             if inst.tradingsymbol in self.spots:
                 px = self.spots[inst.tradingsymbol]
-                out[inst.tradingsymbol] = Quote(symbol=inst.tradingsymbol, ltp=px, open=px, bid=px, ask=px, depth_qty=1000)
+                op = self.spot_opens.get(inst.tradingsymbol, px)
+                out[inst.tradingsymbol] = Quote(symbol=inst.tradingsymbol, ltp=px, open=op, bid=px, ask=px, depth_qty=1000)
             else:
+                ltp = self.opt.get(inst.tradingsymbol, D("110"))
+                op = self.opt_open.get(inst.tradingsymbol, D("110"))
                 out[inst.tradingsymbol] = Quote(
-                    symbol=inst.tradingsymbol, ltp=D("110"), open=D("110"), bid=D("109.5"), ask=D("110.5"), depth_qty=5000
+                    symbol=inst.tradingsymbol, ltp=ltp, open=op, bid=ltp - D("0.5"), ask=ltp + D("0.5"), depth_qty=5000
                 )
         return out
 
@@ -277,6 +283,125 @@ def test_live_exchange_and_underlying_switch_reloads_without_restart(tmp_path):
                 "BANKNIFTY51100CE",
                 "BANKNIFTY51200CE",
             ]
+        finally:
+            await test_engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_raising_max_trades_per_day_reopens_session_and_allows_next_trade(tmp_path):
+    today = _trading_day()
+
+    async def scenario():
+        test_engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'multi_trades.db').as_posix()}")
+        async with test_engine.begin() as conn:
+            await conn.run_sync(models.Base.metadata.create_all)
+        test_session_factory = async_sessionmaker(test_engine, expire_on_commit=False)
+
+        data = _MultiExchangeFakeData(today)
+        data.spots["Nifty 50"] = D("25020")
+        for inst in data.nfo_insts:
+            if inst.name == "NIFTY":
+                if inst.instrument_type == "CE":
+                    data.opt_open[inst.tradingsymbol] = D("120")
+                    data.opt[inst.tradingsymbol] = D("90")
+                else:
+                    data.opt_open[inst.tradingsymbol] = D("80")
+                    data.opt[inst.tradingsymbol] = D("70")
+        data.opt["NIFTY25050CE"] = D("125")
+
+        broker = PaperBrokerAdapter(global_settings.paper_engine, data_source=data)
+        clock = SimulatedClock(datetime.combine(today, datetime.min.time()).replace(hour=8, minute=55, tzinfo=IST))
+        state: dict = {}
+        logs: List[tuple] = []
+        params = {
+            "lots": 1,
+            "max_trades_per_day": 1,
+            "stop_loss_points": 20.0,
+            "target_points": 40.0,
+            "exchange": "NFO",
+            "underlying": "NIFTY",
+            "strike_step": 50,
+            "trigger_window_start": "09:15",
+            "trigger_window_end": "11:30",
+        }
+        pool = StrikePoolConfig.default(ce_avg=D("100"), pe_avg=D("95"))
+        notifier = type("N", (), {"send_message": lambda self, text: asyncio.sleep(0)})()
+
+        engine = TradingEngine(
+            global_settings,
+            broker,
+            clock,
+            notifier,
+            state,
+            get_params=lambda: params,
+            get_pool=lambda: pool,
+            log=lambda *a: logs.append(a),
+            session_factory=test_session_factory,
+            sink=_NullSink(),
+            poll_interval=1.0,
+        )
+
+        async def at(hh: int, mm: int, ss: int = 0):
+            clock.set_time(datetime.combine(today, datetime.min.time()).replace(hour=hh, minute=mm, second=ss, tzinfo=IST))
+            await engine.step()
+
+        try:
+            await engine.initialize()
+            await at(9, 0)
+            await at(9, 15, 0)
+            await at(9, 15, 1)
+            data.opt["NIFTY25050CE"] = D("126")
+            await at(9, 15, 2)
+            await at(9, 15, 3)
+            assert engine.fsm.current_state == BotState.POSITION_ACTIVE, (
+                engine.fsm.current_state,
+                engine.guard.trades_today,
+                engine.state.get("pool"),
+                logs[-6:],
+            )
+            assert engine.guard.trades_today == 1
+
+            # Exit 1st trade via target hit (entry 126.25 + target 40 = 166.25) -> seals into MONITORING_EOD at 1/1
+            data.opt["NIFTY25050CE"] = D("167")
+            await at(9, 15, 4)
+            assert engine.ctx.position is None
+            assert engine.fsm.current_state == BotState.MONITORING_EOD
+
+            # Verify no SPOT_QUOTE_MISSING spam while waiting in MONITORING_EOD inside window
+            before_logs = len(logs)
+            await at(9, 15, 5)
+            assert not any(entry[2] == "SPOT_QUOTE_MISSING" for entry in logs[before_logs:])
+
+            # Operator raises Max Trades / Day from 1 -> 2 live
+            params["max_trades_per_day"] = 2
+            applied = await engine.apply_live_params(dict(params))
+            assert applied is True
+            assert engine.guard.max_trades_per_day == 2
+            assert engine.fsm.current_state == BotState.EVALUATING_TRIGGERS
+
+            # Re-arm (non-qualifying tick then 2 distinct qualifying ticks) for 2nd trade
+            data.opt["NIFTY25050CE"] = D("90")
+            await at(9, 16, 0)
+            data.opt["NIFTY25050CE"] = D("127")
+            await at(9, 16, 1)
+            data.opt["NIFTY25050CE"] = D("128")
+            await at(9, 16, 2)
+            await at(9, 16, 3)
+            assert engine.fsm.current_state == BotState.POSITION_ACTIVE, (
+                engine.fsm.current_state,
+                engine.guard.trades_today,
+                engine.state.get("pool"),
+                logs[-6:],
+            )
+            assert engine.guard.trades_today == 2
+
+            # Close 2nd trade (entry 128.25 + target 40 = 168.25) -> now 2/2, returns to MONITORING_EOD
+            data.opt["NIFTY25050CE"] = D("169")
+            await at(9, 16, 5)
+            assert engine.ctx.position is None
+            assert engine.guard.trades_today == 2
+            assert engine.fsm.current_state == BotState.MONITORING_EOD
         finally:
             await test_engine.dispose()
 

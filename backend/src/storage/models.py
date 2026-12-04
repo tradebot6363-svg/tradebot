@@ -66,6 +66,7 @@ class SettingsVersion(Base):
     strike_step: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
     expiry_preference: Mapped[str] = mapped_column(String(32), default="CURRENT_WEEK", nullable=False)
     lots: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    max_trades_per_day: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     
     trigger_window_start: Mapped[str] = mapped_column(String(8), default="09:15", nullable=False)
     trigger_window_end: Mapped[str] = mapped_column(String(8), default="09:20", nullable=False)

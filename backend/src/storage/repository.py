@@ -37,6 +37,7 @@ class SettingsRepository:
         strike_step: int = 50,
         trigger_window_start: str = "09:15",
         trigger_window_end: str = "09:20",
+        max_trades_per_day: int = 1,
         commit: bool = True
     ) -> SettingsVersion:
         latest = await SettingsRepository.get_latest_version(session)
@@ -60,6 +61,7 @@ class SettingsRepository:
             strike_step=strike_step,
             trigger_window_start=trigger_window_start,
             trigger_window_end=trigger_window_end,
+            max_trades_per_day=max(1, int(max_trades_per_day)),
             mode=__import__("config.settings", fromlist=["global_settings"]).global_settings.TRADE_MODE,
             is_active=True
         )

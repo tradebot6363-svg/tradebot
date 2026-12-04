@@ -163,7 +163,8 @@ class TradingEngine:
         self.fsm = BotLifecycleFSM()
         self.feed = MarketFeedManager(clock, stale_timeout_seconds=settings.system.stale_feed_timeout_seconds)
         self.arbiter = RaceArbiter(settings.schedule.trigger_window_start, settings.schedule.trigger_window_end)
-        self.guard = EntryGuard(max_trades_per_day=settings.risk.max_trades_per_day)
+        initial_max_trades = max(1, int(get_params().get("max_trades_per_day", settings.risk.max_trades_per_day) or 1))
+        self.guard = EntryGuard(max_trades_per_day=initial_max_trades)
         self.om = OrderExecutionManager(broker, settings.order_execution.max_retries, settings.order_execution.retry_delay_ms, settings.TRADE_MODE, settings.BROKER_TYPE)
         self.reconciler = StartupReconciler(broker)
         self.selector: Optional[MultiStrikeSelector] = None
@@ -186,6 +187,7 @@ class TradingEngine:
         self._last_cycle_error: Optional[str] = None
         self._health_entry_lock = False
         self._manual_entry_lock = False
+        self._kill_switch_sealed = False
         self._reconciliation_status = "NOT_STARTED"
         self._lease_owned = False
         self._lease_owner_id: Optional[str] = None
@@ -226,7 +228,8 @@ class TradingEngine:
                 and now.time() < _t(self.settings.schedule.eod_backup_time)
                 and RaceArbiter._to_seconds(now.strftime("%H:%M:%S"))
                 <= RaceArbiter._to_seconds(end_time)
-                and self.guard.trades_today == 0
+                and self.guard.more_trades_allowed
+                and not self._kill_switch_sealed
                 and not self.arbiter.has_winner
                 and not self.arbiter.is_sealed
             )
@@ -238,17 +241,25 @@ class TradingEngine:
                 ctx.skip_reason = None
 
             if (
-                session_is_open
+                ctx_is_today
                 and ctx
                 and ctx.open_captured
+                and now.time() < _t(self.settings.schedule.eod_backup_time)
+                and RaceArbiter._to_seconds(now.strftime("%H:%M:%S"))
+                <= RaceArbiter._to_seconds(end_time)
                 and self.fsm.current_state == BotState.MONITORING_EOD
-                and self.guard.trades_today == 0
-                and not self.arbiter.has_winner
+                and self.guard.more_trades_allowed
+                and not self._kill_switch_sealed
                 and not self.killed
                 and not self.paused
                 and not self._health_entry_lock
                 and not self._manual_entry_lock
             ):
+                if self.arbiter.is_sealed or self.arbiter.has_winner:
+                    self.arbiter.reopen()
+                    session_is_open = True
+                if self.selector:
+                    self.selector.winner_symbol = None
                 self.fsm.transition_to(
                     BotState.EVALUATING_TRIGGERS,
                     reason="Trigger window extended by operator",
@@ -272,11 +283,19 @@ class TradingEngine:
             await reconcile(list(instruments))
 
     async def apply_live_params(self, params: Dict[str, Any]) -> bool:
-        """Apply live parameter updates (including exchange, underlying, strike_step, lots, SL, target, averages) while flat."""
+        """Apply live parameter updates while flat and daily trade quota remains open."""
         async with self._lock:
             ctx = self.ctx
-            if not ctx or ctx.pending or ctx.positions or ctx.untracked_position or self.guard.trades_today > 0:
+            if not ctx or ctx.pending or ctx.positions or ctx.untracked_position:
                 return False
+
+            target_max_trades = max(
+                1, int(params.get("max_trades_per_day", self.guard.max_trades_per_day) or 1)
+            )
+            if self.guard.trades_today >= target_max_trades:
+                return False
+
+            self.guard.max_trades_per_day = target_max_trades
 
             if not ctx.broker_ready:
                 if ctx.skip_reason and ctx.skip_reason.startswith("No spot-index definition"):
@@ -295,7 +314,7 @@ class TradingEngine:
             exchange_changed = new_exchange != old_exchange
             underlying_changed = new_underlying != old_underlying
 
-            if exchange_changed or underlying_changed:
+            if (exchange_changed or underlying_changed) and self.guard.trades_today == 0:
                 instruments = await self.broker.get_instruments(new_exchange)
                 if not instruments:
                     self.log(
@@ -343,9 +362,40 @@ class TradingEngine:
                     f"Reloaded {len(instruments)} {new_exchange} instruments live; spot = {spot.tradingsymbol}",
                 )
 
-            for key in ("lots", "stop_loss_points", "target_points", "reference_ce_avg", "reference_pe_avg", "strike_step"):
+            for key in (
+                "lots",
+                "stop_loss_points",
+                "target_points",
+                "reference_ce_avg",
+                "reference_pe_avg",
+                "strike_step",
+                "max_trades_per_day",
+            ):
                 if key in params:
                     ctx.params[key] = params[key]
+
+            now = self.clock.now()
+            if (
+                ctx.open_captured
+                and self.fsm.current_state == BotState.MONITORING_EOD
+                and self.guard.more_trades_allowed
+                and not self._kill_switch_sealed
+                and not self.killed
+                and not self.paused
+                and not self._health_entry_lock
+                and not self._manual_entry_lock
+                and now.time() < _t(self.settings.schedule.eod_backup_time)
+                and RaceArbiter._to_seconds(now.strftime("%H:%M:%S"))
+                <= RaceArbiter._to_seconds(self.arbiter.window_end)
+            ):
+                if self.arbiter.is_sealed or self.arbiter.has_winner:
+                    self.arbiter.reopen()
+                if self.selector:
+                    self.selector.winner_symbol = None
+                self.fsm.transition_to(
+                    BotState.EVALUATING_TRIGGERS,
+                    reason=f"Daily trade limit updated ({self.guard.trades_today}/{self.guard.max_trades_per_day})",
+                )
 
             self.log(
                 "INFO",
@@ -353,7 +403,8 @@ class TradingEngine:
                 "LIVE_PARAMS_UPDATED",
                 f"exchange={ctx.params.get('exchange')} underlying={ctx.params.get('underlying')} "
                 f"step={ctx.params.get('strike_step')} lots={ctx.params.get('lots')} "
-                f"sl={ctx.params.get('stop_loss_points')} target={ctx.params.get('target_points')}",
+                f"sl={ctx.params.get('stop_loss_points')} target={ctx.params.get('target_points')} "
+                f"max_trades={self.guard.max_trades_per_day}",
             )
             await self._publish()
             return True
@@ -513,7 +564,7 @@ class TradingEngine:
             if not ctx.open_captured:
                 return
 
-        if self.selector and not self.paused and not ctx.pending and not ctx.positions and not ctx.untracked_position and not self._health_entry_lock and not self._manual_entry_lock:
+        if self.fsm.current_state == BotState.EVALUATING_TRIGGERS and self.selector and not self.paused and not ctx.pending and not ctx.positions and not ctx.untracked_position and not self._health_entry_lock and not self._manual_entry_lock:
             if t <= window_end_t:
                 self._message = "Evaluating strike pool"
                 await self._evaluate(now, quotes)
@@ -536,7 +587,9 @@ class TradingEngine:
         self.ctx = DayContext(d, is_trading_day(d))
         self.selector = None
         self.arbiter.reset_for_new_day()
+        self.guard.max_trades_per_day = max(1, int(self.get_params().get("max_trades_per_day", self.settings.risk.max_trades_per_day) or 1))
         self.guard.reset_for_new_day()
+        self._kill_switch_sealed = False
         self.paused = False
         async with self.session_factory() as s:
             entries = await OrderRepository.count_entry_orders(s, d.isoformat())
@@ -561,6 +614,7 @@ class TradingEngine:
             ctx.last_prepare_attempt = now
             self._advance(BotState.PREPARING_SESSION)
             params = dict(self.get_params())
+            self.guard.max_trades_per_day = max(1, int(params.get("max_trades_per_day", self.settings.risk.max_trades_per_day) or 1))
             self._message = "Logging in to broker"
             if not await self.broker.authenticate():
                 self._message = "Broker login FAILED - retrying every 30s"
@@ -858,7 +912,7 @@ class TradingEngine:
         async with self.session_factory() as s:
             placed = await self.om.execute_entry(
                 s, now.date().isoformat(), signal.symbol, qty, eo.order_type, signal.trigger_price,
-                eo.limit_buffer_points, params.get("exchange", "NFO"), self.settings.risk.max_trades_per_day, inst.tick_size)
+                eo.limit_buffer_points, params.get("exchange", "NFO"), self.guard.max_trades_per_day, inst.tick_size)
         if placed is None:
             self.selector.on_entry_rejected(signal.symbol)
             self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="Entry order rejected")
@@ -1308,6 +1362,7 @@ class TradingEngine:
             self.killed = self.paused = False
             if self.fsm.current_state == BotState.EMERGENCY_STOP:
                 self.fsm.transition_to(BotState.MONITORING_EOD, reason="Kill switch reset - no more trading today")
+            self._kill_switch_sealed = True
             self.arbiter.seal_window()
             self.log("INFO", "CONTROL", "KILL_SWITCH_RESET", "Kill switch cleared. The bot stays flat for the rest of today and resumes next session.")
             await self._publish()

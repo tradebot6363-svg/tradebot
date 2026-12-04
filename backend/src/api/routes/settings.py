@@ -41,6 +41,7 @@ class SettingsUpdateRequest(BaseModel):
     strike_step: Optional[int] = Field(default=50, ge=1)
     trigger_window_start: Optional[str] = Field(default="09:15")
     trigger_window_end: Optional[str] = Field(default="09:20")
+    max_trades_per_day: Optional[int] = Field(default=None, ge=1, le=50)
 
 
 current_settings = {
@@ -55,6 +56,7 @@ current_settings = {
     "strike_step": global_settings.strategy.strike_step,
     "trigger_window_start": global_settings.schedule.trigger_window_start,
     "trigger_window_end": global_settings.schedule.trigger_window_end,
+    "max_trades_per_day": int(global_settings.risk.max_trades_per_day),
     "last_updated": None,
 }
 
@@ -105,6 +107,7 @@ async def load_from_db() -> None:
         "stop_loss_points": float(v.stop_loss_value), "target_points": float(v.target_value),
         "exchange": v.exchange, "underlying": v.underlying, "strike_step": v.strike_step,
         "trigger_window_start": v.trigger_window_start, "trigger_window_end": v.trigger_window_end,
+        "max_trades_per_day": int(getattr(v, "max_trades_per_day", None) or global_settings.risk.max_trades_per_day),
         "last_updated": v.created_at.isoformat() if v.created_at else None,
     })
     from src.api.routes import strikes
@@ -141,6 +144,8 @@ async def update_settings(payload: SettingsUpdateRequest, persist_db: bool = Tru
         proposed["trigger_window_start"] = payload.trigger_window_start
     if "trigger_window_end" in payload.model_fields_set and payload.trigger_window_end:
         proposed["trigger_window_end"] = payload.trigger_window_end
+    if "max_trades_per_day" in payload.model_fields_set and payload.max_trades_per_day is not None:
+        proposed["max_trades_per_day"] = int(payload.max_trades_per_day)
 
     from src.api.routes import strikes
     from src.storage.repository import SettingsRepository, StrikePoolRepository
@@ -175,7 +180,9 @@ async def update_settings(payload: SettingsUpdateRequest, persist_db: bool = Tru
                 underlying=proposed["underlying"], strike_selection_rule="POOL",
                 strike_step=proposed["strike_step"],
                 trigger_window_start=proposed["trigger_window_start"],
-                trigger_window_end=proposed["trigger_window_end"], commit=False)
+                trigger_window_end=proposed["trigger_window_end"],
+                max_trades_per_day=int(proposed.get("max_trades_per_day", 1)),
+                commit=False)
             pool_row = await StrikePoolRepository.save(
                 session, json.dumps(pool_payload, separators=(",", ":")), commit=False)
             await session.commit()
