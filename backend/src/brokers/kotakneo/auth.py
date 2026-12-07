@@ -95,7 +95,10 @@ class KotakNeoAuthenticator:
                     "totp": totp_code,
                 },
             )
-            step1_resp.raise_for_status()
+            if step1_resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Kotak Neo tradeApiLogin HTTP {step1_resp.status_code}: {step1_resp.text[:300]}"
+                )
             step1_json = step1_resp.json()
             step1_data = step1_json.get("data") if isinstance(step1_json, dict) else None
             if not isinstance(step1_data, dict):
@@ -120,7 +123,10 @@ class KotakNeoAuthenticator:
                 headers=step2_headers,
                 json={"mpin": self.mpin},
             )
-            step2_resp.raise_for_status()
+            if step2_resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Kotak Neo tradeApiValidate HTTP {step2_resp.status_code}: {step2_resp.text[:300]}"
+                )
             step2_json = step2_resp.json()
             step2_data = step2_json.get("data") if isinstance(step2_json, dict) else None
             if not isinstance(step2_data, dict):

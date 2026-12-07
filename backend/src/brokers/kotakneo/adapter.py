@@ -2,6 +2,7 @@
 src/brokers/kotakneo/adapter.py
 Kotak Neo Trade API v2 adapter conforming to IBrokerAdapter.
 """
+import asyncio
 import csv
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -9,7 +10,7 @@ import io
 import json
 import logging
 import re
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote
 
 import httpx
@@ -97,6 +98,120 @@ def _parse_strike(raw_strike: str, symbol: str, is_option: bool) -> Optional[Dec
     if val >= Decimal("100000"):
         return scaled
     return val
+
+
+def _parse_kotak_csv(csv_text: str, segment: str, exchange: str) -> Tuple[List[InstrumentInfo], Dict[str, str]]:
+    """Parse Kotak Neo scrip master CSV in a worker thread without blocking the event loop."""
+    parsed: List[InstrumentInfo] = []
+    token_map: Dict[str, str] = {}
+    reader = csv.reader(io.StringIO(csv_text))
+    header = next(reader, None)
+    if not header:
+        return parsed, token_map
+
+    col = {h.strip().rstrip(";"): idx for idx, h in enumerate(header) if h and h.strip()}
+    idx_sym = col.get("pTrdSymbol")
+    idx_tok = col.get("pSymbol")
+    if idx_sym is None or idx_tok is None:
+        return parsed, token_map
+
+    idx_exch = col.get("pExchSeg")
+    idx_name = col.get("pSymbolName")
+    idx_inst = col.get("pInstType")
+    idx_opt = col.get("pOptionType")
+    idx_tick = col.get("dTickSize")
+    idx_lot = col.get("lLotSize")
+    idx_strike = col.get("dStrikePrice")
+    idx_exp_str = col.get("pExpiryDate")
+    idx_exp_epoch = col.get("lExpiryDate")
+    n_cols = len(header)
+
+    expiry_cache: Dict[Tuple[str, str, str], Optional[datetime]] = {}
+    tick_cache: Dict[Tuple[str, bool], Decimal] = {}
+    zero_price = Decimal("0.0")
+    default_tick = Decimal("0.05")
+    one = Decimal("1")
+    hundred = Decimal("100")
+
+    def _cell(row: List[str], idx: Optional[int]) -> str:
+        if idx is None or idx >= len(row):
+            return ""
+        return row[idx].strip()
+
+    for row in reader:
+        if len(row) < 2:
+            continue
+        if len(row) > n_cols:
+            pass
+        row_seg = _cell(row, idx_exch).lower() or segment
+        if row_seg != segment:
+            continue
+        symbol = _cell(row, idx_sym)
+        token_str = _cell(row, idx_tok)
+        if not symbol or not token_str:
+            continue
+
+        name = _cell(row, idx_name)
+        inst_type = _cell(row, idx_inst).upper()
+        opt_type = _cell(row, idx_opt).upper()
+        is_option = opt_type in ("CE", "PE") or inst_type in ("OPTIDX", "OPTSTK")
+
+        if opt_type in ("CE", "PE"):
+            canon_type = opt_type
+        elif is_option:
+            sym_u = symbol.upper()
+            if sym_u.endswith("CE"):
+                canon_type = "CE"
+            elif sym_u.endswith("PE"):
+                canon_type = "PE"
+            else:
+                canon_type = inst_type
+        elif inst_type in ("FUTIDX", "FUTSTK", "FUTCOM", "FUTCUR"):
+            canon_type = "FUT"
+        else:
+            canon_type = inst_type or "EQ"
+
+        raw_tick = _cell(row, idx_tick)
+        tick_key = (raw_tick, is_option)
+        tick = tick_cache.get(tick_key)
+        if tick is None:
+            tick = _to_decimal(raw_tick, default_tick) or default_tick
+            if tick >= one and is_option:
+                tick = tick / hundred
+            tick_cache[tick_key] = tick
+
+        lot_size = max(1, _to_int(_cell(row, idx_lot), 1))
+        strike = _parse_strike(_cell(row, idx_strike), symbol, is_option) if is_option else None
+
+        exp_str = _cell(row, idx_exp_str)
+        exp_epoch = _cell(row, idx_exp_epoch)
+        exp_key = (exp_str, exp_epoch, "" if (exp_str or exp_epoch) else symbol)
+        if exp_key in expiry_cache:
+            expiry = expiry_cache[exp_key]
+        else:
+            expiry = _parse_expiry(exp_str, exp_epoch, symbol)
+            expiry_cache[exp_key] = expiry
+
+        token_int = _to_int(token_str, 0)
+        parsed.append(
+            InstrumentInfo(
+                instrument_token=token_int,
+                exchange_token=token_int,
+                tradingsymbol=symbol,
+                name=name,
+                last_price=zero_price,
+                expiry=expiry,
+                strike=strike,
+                tick_size=tick,
+                lot_size=lot_size,
+                instrument_type=canon_type,
+                segment=row_seg,
+                exchange=exchange,
+            )
+        )
+        token_map[symbol] = token_str
+
+    return parsed, token_map
 
 
 def _map_order_status(raw_status: Any) -> BrokerOrderStatus:
@@ -278,97 +393,49 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
         cache_path = BASE_DIR / "data" / f"kotakneo_instruments_{segment}.csv"
         csv_text = ""
 
-        try:
-            paths_resp = await self._http().get(
-                f"{self._session.base_url}/script-details/1.0/masterscrip/file-paths",
-                headers=self._data_headers(),
-            )
-            paths_resp.raise_for_status()
-            paths_json = paths_resp.json()
-            data_block = paths_json.get("data") if isinstance(paths_json, dict) else None
-            if not isinstance(data_block, dict):
-                data_block = paths_json if isinstance(paths_json, dict) else {}
-            files_paths = data_block.get("filesPaths") or []
-            target_url = next(
-                (str(u) for u in files_paths if f"/{segment}" in str(u).lower() or f"{segment}." in str(u).lower()),
-                None,
-            )
-            if not target_url:
-                raise RuntimeError(f"No scrip master path returned for segment {segment}")
-            csv_resp = await self._http().get(target_url, timeout=45.0)
-            csv_resp.raise_for_status()
-            csv_text = csv_resp.text
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(csv_text, encoding="utf-8")
-            logger.info("Downloaded Kotak Neo scrip master for %s (%s).", exchange, segment)
-        except Exception as exc:
-            logger.warning("Failed downloading Kotak Neo scrip master (%s); trying local cache.", exc)
-            if cache_path.exists():
-                csv_text = cache_path.read_text(encoding="utf-8")
-            else:
-                logger.error("No Kotak Neo local instrument cache available for %s.", segment)
-                return []
+        if cache_path.exists() and cache_path.stat().st_size > 0:
+            try:
+                if datetime.fromtimestamp(cache_path.stat().st_mtime).date() == date.today():
+                    csv_text = await asyncio.to_thread(cache_path.read_text, encoding="utf-8")
+                    logger.info("Loaded Kotak Neo scrip master from today's local cache (%s).", segment)
+            except OSError:
+                csv_text = ""
 
-        parsed: List[InstrumentInfo] = []
-        self._symbol_token_map.clear()
-        reader = csv.DictReader(io.StringIO(csv_text))
-        for raw_row in reader:
-            row = {k.strip().rstrip(";"): (v.strip() if isinstance(v, str) else "") for k, v in raw_row.items() if k}
-            symbol = row.get("pTrdSymbol", "")
-            token_str = row.get("pSymbol", "")
-            if not symbol or not token_str:
-                continue
-
-            row_seg = (row.get("pExchSeg") or segment).lower()
-            if row_seg != segment:
-                continue
-
-            name = row.get("pSymbolName", "")
-            inst_type = (row.get("pInstType") or "").upper()
-            opt_type = (row.get("pOptionType") or "").upper()
-            is_option = opt_type in ("CE", "PE") or inst_type in ("OPTIDX", "OPTSTK")
-
-            if opt_type in ("CE", "PE"):
-                canon_type = opt_type
-            elif is_option:
-                if symbol.upper().endswith("CE"):
-                    canon_type = "CE"
-                elif symbol.upper().endswith("PE"):
-                    canon_type = "PE"
-                else:
-                    canon_type = inst_type
-            elif inst_type in ("FUTIDX", "FUTSTK", "FUTCOM", "FUTCUR"):
-                canon_type = "FUT"
-            else:
-                canon_type = inst_type or "EQ"
-
-            tick = _to_decimal(row.get("dTickSize"), Decimal("0.05")) or Decimal("0.05")
-            if tick >= Decimal("1") and is_option:
-                tick = tick / Decimal("100")
-
-            lot_size = max(1, _to_int(row.get("lLotSize"), 1))
-            strike = _parse_strike(row.get("dStrikePrice", ""), symbol, is_option)
-            expiry = _parse_expiry(row.get("pExpiryDate", ""), row.get("lExpiryDate", ""), symbol)
-            token_int = _to_int(token_str, 0)
-
-            parsed.append(
-                InstrumentInfo(
-                    instrument_token=token_int,
-                    exchange_token=token_int,
-                    tradingsymbol=symbol,
-                    name=name,
-                    last_price=Decimal("0.0"),
-                    expiry=expiry,
-                    strike=strike,
-                    tick_size=tick,
-                    lot_size=lot_size,
-                    instrument_type=canon_type,
-                    segment=row_seg,
-                    exchange=exchange,
+        if not csv_text:
+            try:
+                paths_resp = await self._http().get(
+                    f"{self._session.base_url}/script-details/1.0/masterscrip/file-paths",
+                    headers=self._data_headers(),
                 )
-            )
-            self._symbol_token_map[symbol] = token_str
+                paths_resp.raise_for_status()
+                paths_json = paths_resp.json()
+                data_block = paths_json.get("data") if isinstance(paths_json, dict) else None
+                if not isinstance(data_block, dict):
+                    data_block = paths_json if isinstance(paths_json, dict) else {}
+                files_paths = data_block.get("filesPaths") or []
+                target_url = next(
+                    (str(u) for u in files_paths if f"/{segment}" in str(u).lower() or f"{segment}." in str(u).lower()),
+                    None,
+                )
+                if not target_url:
+                    raise RuntimeError(f"No scrip master path returned for segment {segment}")
+                csv_resp = await self._http().get(target_url, timeout=45.0)
+                csv_resp.raise_for_status()
+                raw_bytes = csv_resp.content
+                csv_text = await asyncio.to_thread(raw_bytes.decode, "utf-8", "replace")
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(cache_path.write_bytes, raw_bytes)
+                logger.info("Downloaded Kotak Neo scrip master for %s (%s).", exchange, segment)
+            except Exception as exc:
+                logger.warning("Failed downloading Kotak Neo scrip master (%s); trying local cache.", exc)
+                if cache_path.exists():
+                    csv_text = await asyncio.to_thread(cache_path.read_text, encoding="utf-8")
+                else:
+                    logger.error("No Kotak Neo local instrument cache available for %s.", segment)
+                    return []
 
+        parsed, token_map = await asyncio.to_thread(_parse_kotak_csv, csv_text, segment, exchange)
+        self._symbol_token_map = token_map
         self._instruments_cache = parsed
         self._instruments_loaded_on = date.today()
         self._instruments_exchange = exchange
