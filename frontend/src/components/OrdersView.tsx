@@ -54,7 +54,7 @@ export const OrdersView: React.FC = () => {
       {/* Orders Ledger */}
       <div className="bg-[#0c111c] border border-slate-800 rounded-2xl p-5 shadow-xl">
         <h2 className="text-sm font-bold uppercase tracking-wider text-white mb-4 flex items-center gap-2">
-          <FileText className="w-4 h-4 text-blue-400" /> Orders Ledger (Angel One SmartAPI)
+          <FileText className="w-4 h-4 text-blue-400" /> Orders Ledger
         </h2>
         <div className="orders-table overflow-x-auto">
           <table className="w-full text-left text-xs">

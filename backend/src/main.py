@@ -46,13 +46,33 @@ def _kite(settings):
         password=settings.KITE_PASSWORD, totp_key=settings.KITE_TOTP_KEY, access_token=settings.KITE_ACCESS_TOKEN)
 
 
+def _kotakneo(settings):
+    from src.brokers.kotakneo.adapter import KotakNeoBrokerAdapter
+    api_key = (settings.KOTAKNEO_API_KEY or settings.KOTAKNEO_ACCESS_TOKEN).strip()
+    return KotakNeoBrokerAdapter(
+        api_key=api_key,
+        ucc=settings.KOTAKNEO_UCC,
+        mobile_number=settings.KOTAKNEO_MOBILE_NUMBER,
+        mpin=settings.KOTAKNEO_MPIN,
+        totp_secret=settings.KOTAKNEO_TOTP_SECRET,
+        login_base_url=settings.KOTAKNEO_LOGIN_BASE_URL,
+    )
+
+
 def create_broker_adapter(settings):
     broker_type, mode = settings.BROKER_TYPE.upper(), settings.TRADE_MODE.upper()
-    if broker_type not in ("ANGELONE", "KITE"):
-        raise SystemExit(f"Unsupported BROKER_TYPE {broker_type!r} (use ANGELONE or KITE)")
+    if broker_type not in ("ANGELONE", "KITE", "KOTAKNEO"):
+        raise SystemExit(f"Unsupported BROKER_TYPE {broker_type!r} (use ANGELONE, KOTAKNEO, or KITE)")
     if mode == "PAPER":
         logger.info("PAPER mode: simulated fills on live %s market data.", broker_type)
-        return PaperBrokerAdapter(settings.paper_engine, data_source=_angel(settings) if broker_type == "ANGELONE" else _kite(settings))
+        data_source = (
+            _angel(settings)
+            if broker_type == "ANGELONE"
+            else _kotakneo(settings)
+            if broker_type == "KOTAKNEO"
+            else _kite(settings)
+        )
+        return PaperBrokerAdapter(settings.paper_engine, data_source=data_source)
     if mode == "LIVE":
         if broker_type == "ANGELONE":
             if not settings.ANGELONE_API_KEY or not settings.ANGELONE_CLIENT_ID or not settings.ANGELONE_PASSWORD or not settings.ANGELONE_TOTP_SECRET:
@@ -61,6 +81,9 @@ def create_broker_adapter(settings):
                 raise SystemExit("Refusing LIVE mode: register a static IP with Angel One and set ANGELONE_STATIC_IP_REGISTERED=true plus ANGELONE_REGISTERED_STATIC_IP.")
             if not settings.ANGELONE_RETAIL_ALGO_UNDERTAKING_CONFIRMED:
                 raise SystemExit("Refusing LIVE mode: confirm the applicable Angel One/NSE tech-savvy retail algo undertaking with your broker before enabling this flag.")
+        elif broker_type == "KOTAKNEO":
+            if not (settings.KOTAKNEO_API_KEY or settings.KOTAKNEO_ACCESS_TOKEN) or not settings.KOTAKNEO_UCC or not settings.KOTAKNEO_MOBILE_NUMBER or not settings.KOTAKNEO_MPIN or not settings.KOTAKNEO_TOTP_SECRET:
+                raise SystemExit("Refusing LIVE mode: KOTAKNEO_API_KEY (or KOTAKNEO_ACCESS_TOKEN), KOTAKNEO_UCC, KOTAKNEO_MOBILE_NUMBER, KOTAKNEO_MPIN, and KOTAKNEO_TOTP_SECRET must be set.")
         elif broker_type == "KITE":
             if not settings.KITE_API_KEY or not settings.KITE_API_SECRET or not settings.KITE_USER_ID:
                 raise SystemExit("Refusing LIVE mode: all KITE_API_KEY, KITE_API_SECRET, KITE_USER_ID must be set.")
@@ -72,6 +95,8 @@ def create_broker_adapter(settings):
         logger.warning("🔴 LIVE TRADING MODE — real orders will be placed on %s.", broker_type)
         if broker_type == "ANGELONE":
             return _angel(settings)
+        if broker_type == "KOTAKNEO":
+            return _kotakneo(settings)
         return _kite(settings)
     raise SystemExit(f"Unsupported TRADE_MODE {mode!r} (use PAPER or LIVE)")
 
@@ -97,8 +122,13 @@ async def run_server():
     from src.storage.session import AsyncSessionLocal
     from src.storage.safety import acquire_engine_lease, heartbeat_engine_lease, release_engine_lease
     owner_id = uuid.uuid4().hex
-    account_identity = (global_settings.ANGELONE_CLIENT_ID if global_settings.BROKER_TYPE.upper() == "ANGELONE"
-                        else global_settings.KITE_USER_ID) or "UNCONFIGURED_ACCOUNT"
+    account_identity = (
+        global_settings.ANGELONE_CLIENT_ID
+        if global_settings.BROKER_TYPE.upper() == "ANGELONE"
+        else global_settings.KOTAKNEO_UCC
+        if global_settings.BROKER_TYPE.upper() == "KOTAKNEO"
+        else global_settings.KITE_USER_ID
+    ) or "UNCONFIGURED_ACCOUNT"
     import hashlib
     account_fingerprint = hashlib.sha256(account_identity.encode("utf-8", "ignore")).hexdigest()[:24]
     lease_key = f"{global_settings.BROKER_TYPE.upper()}:{account_fingerprint}:{global_settings.TRADE_MODE.upper()}"

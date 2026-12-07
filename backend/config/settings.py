@@ -107,7 +107,7 @@ class AppSettings(BaseSettings):
     TRADE_MODE: Literal["PAPER", "LIVE"] = "PAPER"
     CONFIRM_LIVE_TRADING_PHRASE: str = ""
 
-    BROKER_TYPE: str = "ANGELONE"  # ANGELONE | KITE | PAPER
+    BROKER_TYPE: str = "ANGELONE"  # ANGELONE | KOTAKNEO | KITE
 
     # Angel One SmartAPI credentials
     ANGELONE_API_KEY: str = ""
@@ -117,6 +117,15 @@ class AppSettings(BaseSettings):
     ANGELONE_STATIC_IP_REGISTERED: bool = False
     ANGELONE_RETAIL_ALGO_UNDERTAKING_CONFIRMED: bool = False
     ANGELONE_REGISTERED_STATIC_IP: str = ""
+
+    # Kotak Neo Trade API v2 credentials (alternative)
+    KOTAKNEO_API_KEY: str = ""
+    KOTAKNEO_ACCESS_TOKEN: str = ""   # optional alias for KOTAKNEO_API_KEY
+    KOTAKNEO_UCC: str = ""
+    KOTAKNEO_MOBILE_NUMBER: str = ""
+    KOTAKNEO_MPIN: str = ""
+    KOTAKNEO_TOTP_SECRET: str = ""
+    KOTAKNEO_LOGIN_BASE_URL: str = "https://mis.kotaksecurities.com"
 
     # Zerodha Kite Connect credentials (alternative)
     KITE_API_KEY: str = ""

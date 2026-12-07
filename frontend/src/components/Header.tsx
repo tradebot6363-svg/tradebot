@@ -16,6 +16,15 @@ export const Header: React.FC<HeaderProps> = ({ state, isConnected, theme, onTog
   const isKillSwitch = state?.kill_switch_active ?? false;
   const fsmState = state?.fsm_state ?? 'WAITING_MARKET_OPEN';
   const brokerName = state?.broker_name ?? 'ANGELONE';
+  const brokerUpper = brokerName.toUpperCase();
+  const brokerBadge =
+    brokerUpper === 'ANGELONE'
+      ? 'ANGELONE (SMARTAPI)'
+      : brokerUpper === 'KOTAKNEO'
+      ? 'KOTAKNEO (TRADE API V2)'
+      : brokerUpper === 'KITE'
+      ? 'KITE (CONNECT)'
+      : brokerUpper;
   const tradeMode = state?.trade_mode ?? 'PAPER';
   const health = state?.engine_health;
   const tradingLocked = Boolean(health && health.trading_ready === false);
@@ -100,7 +109,7 @@ export const Header: React.FC<HeaderProps> = ({ state, isConnected, theme, onTog
 
             <div className="px-2.5 py-1 rounded-md bg-slate-900 border border-slate-700/60 text-slate-300 font-semibold flex items-center gap-1.5 mono">
               <ShieldCheck className="w-3.5 h-3.5 text-blue-400" />
-              <span>{brokerName.toUpperCase()} (SMARTAPI)</span>
+              <span>{brokerBadge}</span>
             </div>
 
             <div className={`px-2.5 py-1 rounded-md border font-bold mono ${

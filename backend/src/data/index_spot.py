@@ -22,7 +22,7 @@ def spot_instrument(underlying: str, flavour: str = "angel") -> Optional[Instrum
     if row is None:
         return None
     exchange, kite_symbol, angel_symbol, angel_token, kite_token = row
-    symbol, token = (angel_symbol, angel_token) if flavour == "angel" else (kite_symbol, kite_token)
+    symbol, token = (angel_symbol, angel_token) if flavour in ("angel", "kotakneo") else (kite_symbol, kite_token)
     return InstrumentInfo(
         instrument_token=token, exchange_token=token, tradingsymbol=symbol, name=underlying.upper(),
         last_price=Decimal("0"), expiry=None, strike=None, tick_size=Decimal("0.05"), lot_size=1,

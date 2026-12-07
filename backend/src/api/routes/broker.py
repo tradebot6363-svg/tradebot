@@ -17,6 +17,26 @@ router = APIRouter(prefix="/api/broker", tags=["Broker"], dependencies=[Depends(
 
 def _credential_state() -> dict:
     s = global_settings
+    broker = s.BROKER_TYPE.upper()
+    if broker == "KOTAKNEO":
+        required = {
+            "api_key": bool((s.KOTAKNEO_API_KEY or s.KOTAKNEO_ACCESS_TOKEN).strip()),
+            "ucc": bool(s.KOTAKNEO_UCC.strip()),
+            "mobile_number": bool(s.KOTAKNEO_MOBILE_NUMBER.strip()),
+            "mpin": bool(s.KOTAKNEO_MPIN.strip()),
+            "totp_secret": bool(s.KOTAKNEO_TOTP_SECRET.strip()),
+        }
+        return {
+            "broker": broker,
+            "trade_mode": s.TRADE_MODE,
+            "credentials_configured": all(required.values()),
+            "credential_fields": required,
+            "static_ip_registered": False,
+            "retail_algo_undertaking_confirmed": False,
+            "secrets_returned": False,
+            "note": "Credentials are loaded from the local .env file. Restart the bot after changing them.",
+        }
+
     required = {
         "api_key": bool(s.ANGELONE_API_KEY.strip()),
         "client_id": bool(s.ANGELONE_CLIENT_ID.strip()),
@@ -24,9 +44,9 @@ def _credential_state() -> dict:
         "totp_secret": bool(s.ANGELONE_TOTP_SECRET.strip()),
     }
     return {
-        "broker": s.BROKER_TYPE.upper(),
+        "broker": broker,
         "trade_mode": s.TRADE_MODE,
-        "credentials_configured": all(required.values()) if s.BROKER_TYPE.upper() == "ANGELONE" else False,
+        "credentials_configured": all(required.values()) if broker == "ANGELONE" else False,
         "credential_fields": required,
         "static_ip_registered": bool(s.ANGELONE_STATIC_IP_REGISTERED and s.ANGELONE_REGISTERED_STATIC_IP.strip()),
         "retail_algo_undertaking_confirmed": bool(s.ANGELONE_RETAIL_ALGO_UNDERTAKING_CONFIRMED),
@@ -44,40 +64,58 @@ async def broker_status():
 @router.post("/test-connection")
 async def test_connection():
     """Authenticate and verify read-only quote access. Never sends an order."""
-    if global_settings.BROKER_TYPE.upper() != "ANGELONE":
-        raise HTTPException(status_code=400, detail="This diagnostic currently supports ANGELONE only.")
+    broker_type = global_settings.BROKER_TYPE.upper()
+    if broker_type not in {"ANGELONE", "KOTAKNEO"}:
+        raise HTTPException(status_code=400, detail="This diagnostic currently supports ANGELONE and KOTAKNEO.")
     state = _credential_state()
     if not state["credentials_configured"]:
         missing = [k for k, v in state["credential_fields"].items() if not v]
         raise HTTPException(status_code=400, detail="Complete these local .env settings first: " + ", ".join(missing))
     broker = None
     try:
-        from src.brokers.angelone.adapter import AngelOneBrokerAdapter
         from src.data.index_spot import spot_instrument
-        broker = AngelOneBrokerAdapter(
-            api_key=global_settings.ANGELONE_API_KEY,
-            client_id=global_settings.ANGELONE_CLIENT_ID,
-            password=global_settings.ANGELONE_PASSWORD,
-            totp_secret=global_settings.ANGELONE_TOTP_SECRET,
-        )
-        if not await broker.authenticate():
-            raise HTTPException(status_code=502, detail="Angel One authentication failed. Check API key, Client ID, MPIN and TOTP secret; also verify broker-side app/IP settings.")
-        spot = spot_instrument("NIFTY", "angel")
+        if broker_type == "KOTAKNEO":
+            from src.brokers.kotakneo.adapter import KotakNeoBrokerAdapter
+            broker = KotakNeoBrokerAdapter(
+                api_key=(global_settings.KOTAKNEO_API_KEY or global_settings.KOTAKNEO_ACCESS_TOKEN).strip(),
+                ucc=global_settings.KOTAKNEO_UCC,
+                mobile_number=global_settings.KOTAKNEO_MOBILE_NUMBER,
+                mpin=global_settings.KOTAKNEO_MPIN,
+                totp_secret=global_settings.KOTAKNEO_TOTP_SECRET,
+                login_base_url=global_settings.KOTAKNEO_LOGIN_BASE_URL,
+            )
+            if not await broker.authenticate():
+                raise HTTPException(status_code=502, detail="Kotak Neo authentication failed. Check API key, UCC, mobile number, MPIN and TOTP secret.")
+            spot = spot_instrument("NIFTY", "kotakneo")
+            attempts = 2
+        else:
+            from src.brokers.angelone.adapter import AngelOneBrokerAdapter
+            broker = AngelOneBrokerAdapter(
+                api_key=global_settings.ANGELONE_API_KEY,
+                client_id=global_settings.ANGELONE_CLIENT_ID,
+                password=global_settings.ANGELONE_PASSWORD,
+                totp_secret=global_settings.ANGELONE_TOTP_SECRET,
+            )
+            if not await broker.authenticate():
+                raise HTTPException(status_code=502, detail="Angel One authentication failed. Check API key, Client ID, MPIN and TOTP secret; also verify broker-side app/IP settings.")
+            spot = spot_instrument("NIFTY", "angel")
+            attempts = 12
+
         if spot is None:
             raise HTTPException(status_code=500, detail="NIFTY spot instrument configuration is unavailable.")
         quote = None
-        for attempt in range(12):
+        for attempt in range(attempts):
             quotes = await broker.get_quotes([spot])
             quote = quotes.get(spot.tradingsymbol)
             if quote is not None:
                 break
-            if attempt < 11:
+            if attempt < attempts - 1:
                 await asyncio.sleep(0.25)
         if quote is None:
             raise HTTPException(status_code=502, detail="Authentication succeeded, but the NIFTY quote probe failed. Check market hours, subscription and broker data permissions.")
         return {
             "status": "CONNECTED",
-            "broker": "ANGELONE",
+            "broker": broker_type,
             "authentication": "SUCCESS",
             "market_data_probe": "SUCCESS",
             "instrument": spot.tradingsymbol,
@@ -89,13 +127,16 @@ async def test_connection():
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Angel One connection diagnostic failed")
+        logger.exception("%s connection diagnostic failed", broker_type)
         raise HTTPException(status_code=502, detail=f"Connection test failed ({type(exc).__name__}). Check server logs; sensitive broker details are not returned.") from exc
     finally:
-        # Close only the probe's temporary stream; never terminateSession (which can log out the live engine).
+        # Close only local sockets/clients; never terminate/logout the broker session (can revoke the live engine).
         stream = getattr(broker, "_market_stream", None) if broker is not None else None
         if stream is not None:
             stream.close()
+        http_client = getattr(broker, "_client", None) if broker is not None else None
+        if http_client is not None and not http_client.is_closed:
+            await http_client.aclose()
 
 
 @router.get("/market-data-status")

@@ -1136,6 +1136,7 @@ class TradingEngine:
                     if cumulative_qty > 0 and cumulative_avg > 0:
                         account_key = (
                             getattr(self.settings, "ANGELONE_CLIENT_ID", "")
+                            or getattr(self.settings, "KOTAKNEO_UCC", "")
                             or getattr(self.settings, "KITE_USER_ID", "")
                             or "paper-account"
                         )
