@@ -167,6 +167,7 @@ class OrderRepository:
         has already been recorded for (window_start, window_end) on trading_date.
         For legacy rows without trigger_window_* columns, falls back to submitted_at inside [start, end].
         """
+        from datetime import timezone
         import zoneinfo
         from src.core.race_arbiter import RaceArbiter
 
@@ -182,7 +183,8 @@ class OrderRepository:
                     return True
                 continue
             if o.submitted_at is not None:
-                sub = o.submitted_at.astimezone(ist) if o.submitted_at.tzinfo else o.submitted_at.replace(tzinfo=ist)
+                sub_utc = o.submitted_at if o.submitted_at.tzinfo else o.submitted_at.replace(tzinfo=timezone.utc)
+                sub = sub_utc.astimezone(ist)
                 sub_sec = RaceArbiter._to_seconds(sub.strftime("%H:%M:%S"))
                 if w_start <= sub_sec <= w_end:
                     return True

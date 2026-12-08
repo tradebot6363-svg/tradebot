@@ -19,7 +19,7 @@ import logging
 import time as monotonic_time
 from pathlib import Path
 from dataclasses import dataclass
-from datetime import datetime, date, time as dtime
+from datetime import datetime, date, time as dtime, timezone
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
@@ -638,7 +638,8 @@ class TradingEngine:
             if o.status == "CANCELLED" and int(o.filled_quantity or 0) == 0:
                 continue
             if o.submitted_at is not None:
-                sub = o.submitted_at.astimezone(IST) if o.submitted_at.tzinfo else o.submitted_at.replace(tzinfo=IST)
+                sub_utc = o.submitted_at if o.submitted_at.tzinfo else o.submitted_at.replace(tzinfo=timezone.utc)
+                sub = sub_utc.astimezone(IST)
                 sec = RaceArbiter._to_seconds(sub.strftime("%H:%M:%S"))
                 last_cutoff = max(last_cutoff or 0, sec)
 
