@@ -416,3 +416,22 @@ async def test_saving_past_window_at_eod_keeps_today_sealed():
     assert applied is False
     assert h.engine.fsm.current_state == BotState.MONITORING_EOD
     assert h.engine.arbiter.is_sealed is True
+
+
+async def test_health_snapshot_allows_initial_prepare_grace_but_blocks_trading_ready():
+    h = Harness(trading_day())
+    await h.engine.initialize()
+    t0 = datetime.combine(h.today, datetime.min.time()).replace(hour=9, minute=50, tzinfo=IST)
+    h.clock.set_time(t0)
+    h.engine._running = True
+    h.engine._last_cycle_started_at = t0
+    h.engine._last_cycle_completed_at = None
+
+    snap = h.engine.health_snapshot()
+    assert snap["loop_healthy"] is True
+    assert snap["trading_ready"] is False
+
+    # Beyond the 90s startup grace, a hung first cycle must report unhealthy
+    h.clock.set_time(t0 + timedelta(seconds=95))
+    snap_late = h.engine.health_snapshot()
+    assert snap_late["loop_healthy"] is False

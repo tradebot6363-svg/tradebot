@@ -504,13 +504,24 @@ class TradingEngine:
     def health_snapshot(self) -> Dict[str, Any]:
         now = self.clock.now()
         last = self._last_cycle_completed_at
+        started = self._last_cycle_started_at
         cycle_age = (now - last).total_seconds() if last else None
+        start_age = (now - started).total_seconds() if started else None
         max_age = max(10.0, float(self.poll_interval) * 5.0)
-        loop_healthy = bool(self._running and last and cycle_age is not None and 0 <= cycle_age <= max_age)
+        starting_grace = bool(
+            last is None
+            and self._consecutive_cycle_failures == 0
+            and start_age is not None
+            and 0 <= start_age <= 90.0
+        )
+        loop_healthy = bool(
+            self._running
+            and ((last is not None and cycle_age is not None and 0 <= cycle_age <= max_age) or starting_grace)
+        )
         feed_required = bool(self.ctx and self.ctx.prepared and (self.ctx.positions or self.ctx.pending or self.ctx.open_captured))
         required_symbols = [inst.tradingsymbol for inst in self._poll_set()] if feed_required else []
         feed_healthy = not self.feed.stale_symbols(required_symbols) if feed_required else True
-        trading_ready = bool(loop_healthy and self._consecutive_cycle_failures < 3 and not self._health_entry_lock and not self._manual_entry_lock
+        trading_ready = bool(last is not None and loop_healthy and self._consecutive_cycle_failures < 3 and not self._health_entry_lock and not self._manual_entry_lock
                              and self._lease_owned
                              and feed_healthy and not (self.ctx and self.ctx.untracked_position)
                              and self._reconciliation_status in {"RECONCILED_FLAT", "RECONCILED_TRACKED"})

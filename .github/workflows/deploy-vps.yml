@@ -52,7 +52,7 @@ jobs:
           ssh -i ~/.ssh/id_deploy -p "$VPS_PORT" "root@${VPS_HOST}" '
             set -e
             /opt/tradebot/update.sh
-            for i in $(seq 1 15); do
+            for i in $(seq 1 30); do
               if curl -sf http://127.0.0.1:8000/api/health/ready; then
                 echo ""
                 echo "Deploy healthy!"
