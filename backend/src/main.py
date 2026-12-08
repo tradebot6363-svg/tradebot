@@ -72,7 +72,13 @@ def create_broker_adapter(settings):
             if broker_type == "KOTAKNEO"
             else _kite(settings)
         )
-        return PaperBrokerAdapter(settings.paper_engine, data_source=data_source)
+        from src.storage.session import AsyncSessionLocal
+        import hashlib
+        identity = (settings.ANGELONE_CLIENT_ID if broker_type == "ANGELONE" else
+                    settings.KOTAKNEO_UCC if broker_type == "KOTAKNEO" else settings.KITE_USER_ID) or "UNCONFIGURED_ACCOUNT"
+        account_key = f"{broker_type}:{hashlib.sha256(identity.encode('utf-8', 'ignore')).hexdigest()[:24]}"
+        return PaperBrokerAdapter(settings.paper_engine, data_source=data_source,
+                                  session_factory=AsyncSessionLocal, account_key=account_key)
     if mode == "LIVE":
         if broker_type == "ANGELONE":
             if not settings.ANGELONE_API_KEY or not settings.ANGELONE_CLIENT_ID or not settings.ANGELONE_PASSWORD or not settings.ANGELONE_TOTP_SECRET:

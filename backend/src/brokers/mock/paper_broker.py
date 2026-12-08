@@ -12,6 +12,8 @@ Call on_market_data() after every quote poll so resting orders are matched.
 import uuid
 import asyncio
 import logging
+import json
+from functools import wraps
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Dict, Iterable, List, Optional
@@ -26,6 +28,25 @@ from src.brokers.models import (
 
 logger = logging.getLogger("TradeBot.PaperBroker")
 
+def _durable_operation(mutates=False):
+    def decorate(fn):
+        @wraps(fn)
+        async def wrapped(self, *args, **kwargs):
+            async with self._lock:
+                await self._load()
+                previous = self._snapshot() if mutates else None
+                try:
+                    result = await fn(self, *args, **kwargs)
+                    if mutates and self._snapshot() != previous:
+                        await self._save()
+                    return result
+                except BaseException:
+                    if previous is not None:
+                        self._restore(previous)
+                    raise
+        return wrapped
+    return decorate
+
 
 @dataclass
 class _PaperOrder:
@@ -38,16 +59,71 @@ class _PaperOrder:
 
 class PaperBrokerAdapter(IBrokerAdapter):
     def __init__(self, config: PaperEngineConfig, data_source: Optional[IBrokerAdapter] = None,
-                 starting_cash: Decimal = Decimal("500000.00")):
+                 starting_cash: Decimal = Decimal("500000.00"), session_factory=None, account_key: str = "PAPER_LOCAL"):
         self.config = config
         self.data_source = data_source
         self._orders: Dict[str, _PaperOrder] = {}
         self._positions: Dict[str, BrokerPosition] = {}
         self._cash = starting_cash
         self._last: Dict[str, Decimal] = {}
+        self._session_factory = session_factory
+        self._account_key = account_key
+        self._loaded = session_factory is None
+        self._lock = asyncio.Lock()
+
+    def _snapshot(self) -> str:
+        return json.dumps({"version": 1, "cash": str(self._cash), "orders": {
+            oid: {"symbol": o.request.tradingsymbol, "exchange": o.request.exchange,
+                  "side": o.request.transaction_type.value, "quantity": o.request.quantity,
+                  "type": o.request.order_type.value, "price": str(o.request.price) if o.request.price is not None else None,
+                  "trigger": str(o.request.trigger_price) if o.request.trigger_price is not None else None,
+                  "tag": o.request.tag, "status": o.status.value, "triggered": o.triggered,
+                  "filled": o.filled_qty, "average": str(o.average_price) if o.average_price is not None else None}
+            for oid, o in self._orders.items()}, "positions": {
+            key: {"symbol": p.tradingsymbol, "exchange": p.exchange, "token": p.instrument_token,
+                  "quantity": p.quantity, "average": str(p.average_price), "last": str(p.last_price)}
+            for key, p in self._positions.items()}})
+
+    def _restore(self, raw: str) -> None:
+        data = json.loads(raw)
+        if data["version"] != 1:
+            raise ValueError("Unsupported paper broker snapshot version")
+        dec = lambda value: Decimal(value) if value is not None else None
+        orders = {}
+        for oid, o in data["orders"].items():
+            req = BrokerOrderRequest(o["symbol"], o["exchange"], BrokerOrderSide(o["side"]),
+                                     o["quantity"], BrokerOrderType(o["type"]), dec(o["price"]),
+                                     dec(o["trigger"]), o["tag"])
+            orders[oid] = _PaperOrder(req, BrokerOrderStatus(o["status"]), o["triggered"], o["filled"], dec(o["average"]))
+        positions = {key: BrokerPosition(p["symbol"], p["exchange"], p["token"], p["quantity"],
+                     Decimal(p["average"]), Decimal(p["last"]), Decimal("0")) for key, p in data["positions"].items()}
+        self._cash, self._orders, self._positions = Decimal(data["cash"]), orders, positions
+
+    async def _load(self) -> None:
+        if not self._loaded:
+            from src.storage.models import PaperBrokerState
+            async with self._session_factory() as session:
+                row = await session.get(PaperBrokerState, self._account_key)
+                if row:
+                    self._restore(row.snapshot)
+            self._loaded = True
+
+    async def _save(self) -> None:
+        if self._session_factory is None:
+            return
+        from src.storage.models import PaperBrokerState
+        async with self._session_factory() as session:
+            row = await session.get(PaperBrokerState, self._account_key)
+            if row is None:
+                session.add(PaperBrokerState(account_key=self._account_key, snapshot=self._snapshot()))
+            else:
+                row.snapshot = self._snapshot()
+            await session.commit()
 
     # ---- market data is delegated to a real broker; nothing is invented ------------------
     async def authenticate(self) -> bool:
+        async with self._lock:
+            await self._load()
         return await self.data_source.authenticate() if self.data_source else False
 
     async def get_instruments(self, exchange: str = "NFO") -> List[InstrumentInfo]:
@@ -68,16 +144,26 @@ class PaperBrokerAdapter(IBrokerAdapter):
             return self.data_source.market_stream_status()
         return {"started": False, "connected": False, "subscribed_instruments": 0, "cached_ticks": 0}
 
+    @_durable_operation()
     async def get_available_margin(self) -> Decimal:
         return self._cash
 
     # ---- matching --------------------------------------------------------------------------
     async def on_market_data(self, quotes: Dict[str, Quote]) -> None:
-        for sym, q in quotes.items():
-            self._last[sym] = q.ltp
-        for order in list(self._orders.values()):
-            if order.status in (BrokerOrderStatus.OPEN, BrokerOrderStatus.TRIGGER_PENDING):
-                self._try_match(order)
+        async with self._lock:
+            await self._load()
+            previous = self._snapshot()
+            try:
+                for sym, q in quotes.items():
+                    self._last[sym] = q.ltp
+                for order in list(self._orders.values()):
+                    if order.status in (BrokerOrderStatus.OPEN, BrokerOrderStatus.TRIGGER_PENDING):
+                        self._try_match(order)
+                if self._snapshot() != previous:
+                    await self._save()
+            except BaseException:
+                self._restore(previous)
+                raise
 
     def _slip(self, side: BrokerOrderSide, px: Decimal) -> Decimal:
         s = self.config.slippage_points
@@ -129,6 +215,7 @@ class PaperBrokerAdapter(IBrokerAdapter):
         order.status, order.filled_qty, order.average_price = BrokerOrderStatus.COMPLETE, qty, price
 
     # ---- order API --------------------------------------------------------------------------
+    @_durable_operation(mutates=True)
     async def place_order(self, request: BrokerOrderRequest) -> BrokerOrderResponse:
         if self.config.fill_delay_ms > 0:
             await asyncio.sleep(self.config.fill_delay_ms / 1000.0)
@@ -155,6 +242,7 @@ class PaperBrokerAdapter(IBrokerAdapter):
         status = BrokerOrderStatus.COMPLETE if order.status == BrokerOrderStatus.COMPLETE else BrokerOrderStatus.OPEN
         return BrokerOrderResponse(oid, status, "Paper order accepted")
 
+    @_durable_operation(mutates=True)
     async def modify_order(self, order_id: str, price: Optional[Decimal] = None,
                            trigger_price: Optional[Decimal] = None, quantity: Optional[int] = None) -> bool:
         order = self._orders.get(order_id)
@@ -169,6 +257,7 @@ class PaperBrokerAdapter(IBrokerAdapter):
         self._try_match(order)
         return True
 
+    @_durable_operation(mutates=True)
     async def cancel_order(self, order_id: str) -> bool:
         order = self._orders.get(order_id)
         if order is None or order.status not in (BrokerOrderStatus.OPEN, BrokerOrderStatus.TRIGGER_PENDING):
@@ -176,12 +265,14 @@ class PaperBrokerAdapter(IBrokerAdapter):
         order.status = BrokerOrderStatus.CANCELLED
         return True
 
+    @_durable_operation()
     async def get_order_status(self, order_id: str) -> OrderStatusInfo:
         o = self._orders.get(order_id)
         if o is None:
             return OrderStatusInfo(order_id, BrokerOrderStatus.REJECTED, message="unknown order")
         return OrderStatusInfo(order_id, o.status, o.filled_qty, o.average_price)
 
+    @_durable_operation()
     async def get_order_book(self) -> List[BrokerOrderSnapshot]:
         out = []
         for oid, order in self._orders.items():
@@ -190,6 +281,7 @@ class PaperBrokerAdapter(IBrokerAdapter):
                 req.quantity, order.status, order.filled_qty, order.average_price, req.trigger_price, req.tag))
         return out
 
+    @_durable_operation()
     async def get_positions(self) -> List[BrokerPosition]:
         out = []
         for p in self._positions.values():
@@ -202,6 +294,7 @@ class PaperBrokerAdapter(IBrokerAdapter):
     async def get_order_history(self) -> List[BrokerOrderSnapshot]:
         return await self.get_order_book()
 
+    @_durable_operation()
     async def get_trade_history(self) -> List[BrokerTradeRecord]:
         out: List[BrokerTradeRecord] = []
         for oid, order in self._orders.items():

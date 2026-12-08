@@ -16,6 +16,11 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 class Base(DeclarativeBase):
     pass
 
+class PaperBrokerState(Base):
+    __tablename__ = "paper_broker_state"
+    account_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+
 class TradingMode(str, Enum):
     PAPER = "PAPER"
     LIVE = "LIVE"

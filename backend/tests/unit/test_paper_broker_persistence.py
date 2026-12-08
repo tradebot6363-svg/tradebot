@@ -1,0 +1,33 @@
+import asyncio
+from decimal import Decimal
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from config.settings import global_settings
+from src.brokers.mock.paper_broker import PaperBrokerAdapter
+from src.brokers.models import BrokerOrderRequest, BrokerOrderSide, BrokerOrderType, Quote
+from src.storage.models import PaperBrokerState
+
+
+def test_paper_position_and_stop_survive_restart():
+    async def run():
+        db = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with db.begin() as conn:
+            await conn.run_sync(PaperBrokerState.__table__.create)
+        sessions = async_sessionmaker(db, expire_on_commit=False)
+        broker = PaperBrokerAdapter(global_settings.paper_engine, session_factory=sessions, account_key="test")
+        await broker.on_market_data({"NIFTYCE": Quote("NIFTYCE", Decimal("100"))})
+        entry = await broker.place_order(BrokerOrderRequest("NIFTYCE", "NFO", BrokerOrderSide.BUY, 65,
+                                                             BrokerOrderType.LIMIT, Decimal("101")))
+        stop = await broker.place_order(BrokerOrderRequest("NIFTYCE", "NFO", BrokerOrderSide.SELL, 65,
+                                                            BrokerOrderType.SL_LIMIT, Decimal("79"), Decimal("80")))
+        restarted = PaperBrokerAdapter(global_settings.paper_engine, session_factory=sessions, account_key="test")
+        assert (await restarted.get_positions())[0].quantity == 65
+        assert (await restarted.get_order_status(entry.order_id)).filled_qty == 65
+        assert (await restarted.get_order_status(stop.order_id)).status.value == "TRIGGER_PENDING"
+        await restarted.on_market_data({"NIFTYCE": Quote("NIFTYCE", Decimal("80"))})
+        again = PaperBrokerAdapter(global_settings.paper_engine, session_factory=sessions, account_key="test")
+        assert await again.get_positions() == []
+        assert (await again.get_order_status(stop.order_id)).status.value == "COMPLETE"
+        await db.dispose()
+    asyncio.run(run())
