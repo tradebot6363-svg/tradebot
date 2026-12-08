@@ -11,7 +11,7 @@ def test_window_honours_seconds():
     a = RaceArbiter("09:15", "09:20")
     assert a.is_within_window("09:14:59") is False
     assert a.is_within_window("09:15:00") is True
-    assert a.is_within_window("09:20:00") is True
+    assert a.is_within_window("09:20:00") is False
     assert a.is_within_window("09:20:01") is False      # was True before the fix
     assert a.is_within_window("09:20:59") is False
     assert a.is_within_window("09:19") is True           # HH:MM form still works

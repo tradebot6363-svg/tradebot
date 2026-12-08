@@ -39,6 +39,7 @@ class OrderExecutionManager:
         self.broker_name = broker_name.upper()
         self.lease_validator = None
         self.on_ambiguous_submission = None
+        self.entry_window_open = None
 
     def _lock_on_ambiguity(self) -> None:
         if self.on_ambiguous_submission is not None:
@@ -73,6 +74,10 @@ class OrderExecutionManager:
         # Persist UNKNOWN and NEVER automatically resubmit it. Reconcile by broker order book.
         res = None
         for attempt in range(1, attempts + 1):
+            if purpose == "ENTRY" and self.entry_window_open is not None and not self.entry_window_open():
+                await OrderRepository.update_order_status(session, db_order.id, "REJECTED", error_msg="Entry window ended before submission")
+                logger.warning("Entry submission suppressed because the trading window ended")
+                return None
             try:
                 res = await self.broker.place_order(req)
             except Exception as exc:

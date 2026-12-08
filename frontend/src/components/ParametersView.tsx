@@ -230,7 +230,7 @@ export const ParametersView: React.FC = () => {
                 required
                 className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
               />
-              <span className="text-[11px] text-slate-500 mt-1 block">Must stay within 09:15–15:15. After a trade, a replacement window today must start after the current time (blocked while active).</span>
+              <span className="text-[11px] text-slate-500 mt-1 block">At the end time, pending entries are cancelled and open positions are submitted for exit. An exit is not guaranteed to fill immediately.</span>
             </div>
           </div>
         </div>

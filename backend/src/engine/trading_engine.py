@@ -38,7 +38,7 @@ from src.data.feed_manager import MarketFeedManager
 from src.data.parquet_sink import DailyTickParquetSink
 from src.execution.order_manager import OrderExecutionManager, PlacedOrder
 from src.execution.reconciler import StartupReconciler
-from src.storage.models import KillSwitchLog, Position
+from src.storage.models import KillSwitchLog, Position, Order
 from src.storage.repository import MarketOpenRepository, OrderRepository, PositionRepository, FillRepository
 
 logger = logging.getLogger("TradeBot.Engine")
@@ -74,6 +74,7 @@ class ActivePosition:
     exiting: bool = False
     last_exit_attempt: Optional[datetime] = None
     last_sl_check: Optional[datetime] = None
+    window_end_at: Optional[datetime] = None
 
     @property
     def symbol(self) -> str:
@@ -170,6 +171,7 @@ class TradingEngine:
         self.guard = EntryGuard(max_trades_per_day=None)
         self.om = OrderExecutionManager(broker, settings.order_execution.max_retries, settings.order_execution.retry_delay_ms, settings.TRADE_MODE, settings.BROKER_TYPE)
         self.om.on_ambiguous_submission = self._on_ambiguous_submission
+        self.om.entry_window_open = lambda: self.arbiter.is_within_window(self.clock.now().strftime("%H:%M:%S"))
         self.reconciler = StartupReconciler(broker)
         self.selector: Optional[MultiStrikeSelector] = None
         self.ctx: Optional[DayContext] = None
@@ -590,7 +592,7 @@ class TradingEngine:
         if t >= eod_t:
             await self._eod(now)
             return
-        if ctx.skip_reason and not ctx.positions:
+        if ctx.skip_reason and not ctx.positions and not ctx.pending:
             self._message = ctx.skip_reason
             return
 
@@ -607,17 +609,21 @@ class TradingEngine:
                 return
 
         quotes = await self._poll(now)
-
-        for recovered_position in list(ctx.positions.values()):
-            await self._manage_position(now, quotes, sq_t, recovered_position)
+        # Polling can take long enough to cross the window boundary.
+        now = self.clock.now()
+        t = now.time()
         if ctx.pending:
             await self._manage_pending_entry(now)
+        now = self.clock.now()
+        t = now.time()
+        for recovered_position in list(ctx.positions.values()):
+            await self._manage_position(now, quotes, sq_t, recovered_position)
 
         if t < open_t and not ctx.positions:
             self._message = f"Waiting for market open {sched.market_open_time}"
             return
         if not ctx.open_captured and not ctx.positions:
-            if t > window_end_t:
+            if t >= window_end_t:
                 ctx.skip_reason = (
                     "Saved market open restored; trigger window has ended"
                     if self.state.get("spot_open") is not None
@@ -632,7 +638,7 @@ class TradingEngine:
             if self.guard.window_traded or self.arbiter.is_sealed:
                 self.arbiter.seal_window()
                 self.fsm.transition_to(BotState.MONITORING_EOD, reason="Current trigger window already traded")
-            elif t <= window_end_t:
+            elif t < window_end_t:
                 self._message = (
                     f"Waiting for trigger window {self.arbiter.window_start}-{self.arbiter.window_end}"
                     if t < _t(self.arbiter.window_start)
@@ -781,9 +787,14 @@ class TradingEngine:
                         risk.is_trailing_active = risk.current_stop_loss > D(row.entry_price) - risk.stop_loss_points
                         sl_row = await OrderRepository.find_open_sl(s, now.date().isoformat(), row.symbol)
                         sl = PlacedOrder(sl_row.broker_order_id, sl_row.id, BrokerOrderStatus.TRIGGER_PENDING) if sl_row and sl_row.broker_order_id else None
+                        entry_order = await s.get(Order, row.entry_order_id) if row.entry_order_id else None
+                        recovered_window_end = (entry_order.trigger_window_end if entry_order and entry_order.trigger_window_end
+                                                else self.arbiter.window_end)
+                        trade_date = date.fromisoformat(row.trading_date)
+                        deadline = datetime.combine(trade_date, _t(recovered_window_end), tzinfo=IST)
                         pos = ActivePosition(row.id, inst, row.quantity, D(row.entry_price), row.entry_time, risk,
                                              entry_ref=row.id, initial_qty=int(row.initial_quantity or row.quantity),
-                                             sl_order=sl, last_ltp=D(bp.last_price))
+                                             sl_order=sl, last_ltp=D(bp.last_price), window_end_at=deadline)
                         ctx.positions[row.id] = pos
                         if sl is None:
                             await self._restore_sl(s, now, pos, self._exchange())
@@ -1012,6 +1023,11 @@ class TradingEngine:
             self.selector.on_entry_rejected(signal.symbol)
             self.log("WARNING", "RISK", "ENTRY_BLOCKED", f"{signal.symbol}: {reject.value}")
             return
+        # Risk checks and database calls can cross the cutoff while awaiting I/O.
+        if not self.arbiter.is_within_window(self.clock.now().strftime("%H:%M:%S")):
+            self.arbiter.seal_window()
+            self.log("WARNING", "STRATEGY", "ENTRY_WINDOW_EXPIRED", "Entry suppressed because the window has ended.")
+            return
         self.fsm.transition_to(BotState.ORDER_SUBMITTED, reason=f"Signal {signal.symbol}")
         self.log("INFO", "RACE_ARBITER", "SIGNAL_WON", f"{signal.symbol} @ {signal.trigger_price} | {signal.reason}")
         eo = self.settings.order_execution
@@ -1024,6 +1040,11 @@ class TradingEngine:
             if self._manual_entry_lock:
                 self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="Entry submission outcome unknown")
                 await self._notify(f"TradeBot: entry outcome UNKNOWN for {signal.symbol}; reconciliation required")
+                return
+            if not self.arbiter.is_within_window(self.clock.now().strftime("%H:%M:%S")):
+                self.arbiter.seal_window()
+                self.fsm.transition_to(BotState.MONITORING_EOD, reason="Entry window ended before submission")
+                self.log("WARNING", "EXECUTION", "ENTRY_WINDOW_EXPIRED", f"{signal.symbol}: no further entry attempts after window end.")
                 return
             self.selector.on_entry_rejected(signal.symbol)
             self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="Entry order rejected")
@@ -1057,19 +1078,25 @@ class TradingEngine:
                     self.log("CRITICAL", "EXECUTION", "PARTIAL_ENTRY_UNCONFIRMED", f"{pend.instrument.tradingsymbol}: partial fill {info.filled_qty}; remainder state unresolved, keeping order locked.")
                 return
             if info.status in (BrokerOrderStatus.REJECTED, BrokerOrderStatus.CANCELLED):
+                if info.filled_qty > 0:
+                    await self._open_position(s, now, pend, info.average_price, info.filled_qty)
+                    return
                 ctx.pending = None
                 self.selector.on_entry_rejected(pend.instrument.tradingsymbol)
                 self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason=f"Entry {info.status.value}")
                 self.log("WARNING", "EXECUTION", "ENTRY_NOT_FILLED", f"{pend.instrument.tradingsymbol}: {info.status.value} {info.message or ''}")
                 return
             # still resting: cancel once the trigger window is over (unfilled_0920_action = CANCEL)
-            if now.time() > _t(self.arbiter.window_end) and self.settings.order_execution.unfilled_0920_action == "CANCEL":
+            if now.time() >= _t(self.arbiter.window_end):
                 cancelled = await self.om.cancel(s, pend.placed)
                 info = await self.om.sync_order(s, pend.placed, now)
                 if info.status == BrokerOrderStatus.COMPLETE:      # filled while we were cancelling
-                    await self._open_position(s, now, pend, info.average_price, info.filled_qty or pend.qty)
+                    await self._open_position(s, now, pend, info.average_price, info.filled_qty)
                     return
                 if info.status in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
+                    if info.filled_qty > 0:
+                        await self._open_position(s, now, pend, info.average_price, info.filled_qty)
+                        return
                     ctx.pending = None
                     self.guard.on_entry_unfilled()
                     self.arbiter.seal_window()
@@ -1104,10 +1131,11 @@ class TradingEngine:
             exchange=pend.instrument.exchange, instrument_token=pend.instrument.instrument_token,
             option_type=pend.instrument.instrument_type, strike=pend.instrument.strike,
             expiry=pend.instrument.expiry.date().isoformat() if hasattr(pend.instrument.expiry, "date") else (pend.instrument.expiry.isoformat() if pend.instrument.expiry else None),
-            lot_size=pend.instrument.lot_size)
+            lot_size=pend.instrument.lot_size, entry_order_id=pend.placed.db_id)
         self.guard.on_entry_filled()
         pos = ActivePosition(row.id, pend.instrument, qty, D(entry), now, risk, entry_ref=row.id,
-                             initial_qty=qty, last_ltp=D(entry))
+                             initial_qty=qty, last_ltp=D(entry),
+                             window_end_at=datetime.combine(now.date(), _t(self.arbiter.window_end), tzinfo=IST))
         pos.sl_order = await self.om.place_exchange_stop_loss(
             s, now.date().isoformat(), row.id, pos.symbol, qty, risk.current_stop_loss,
             ctx.params.get("exchange", "NFO"), tick=pend.instrument.tick_size)
@@ -1145,6 +1173,11 @@ class TradingEngine:
                 return
         if now.time() >= sq_t:
             await self._exit(now, "AUTO_SQUAREOFF", pos)
+            return
+        deadline = pos.window_end_at or datetime.combine(now.date(), _t(self.arbiter.window_end), tzinfo=IST)
+        if now >= deadline:
+            self._message = "Trading window ended; attempting to close open positions"
+            await self._exit(now, "WINDOW_END", pos)
             return
         if q is None:
             return
@@ -1211,7 +1244,25 @@ class TradingEngine:
         try:
             exchange = self._exchange()
             async with self.session_factory() as s:
-                # 1. cancel the exchange SL first so it can never double-sell the position
+                # Confirm an executable quote before cancelling protection. A missing
+                # bid must never leave a position unnecessarily unprotected.
+                if pos.sl_order:
+                    prior_sl = await self.om.sync_order(s, pos.sl_order, now)
+                    if prior_sl.status == BrokerOrderStatus.COMPLETE:
+                        if not prior_sl.average_price or prior_sl.average_price <= 0 or prior_sl.filled_qty != pos.qty:
+                            self._lock_uncertain_fill(pos.symbol, pos.db_id)
+                            return False
+                        await self._finalize_exit(now, prior_sl.average_price, "EXCHANGE_SL", pos)
+                        return True
+                    if prior_sl.status == BrokerOrderStatus.UNKNOWN:
+                        self.log("CRITICAL", "EXECUTION", "SL_STATUS_UNKNOWN", f"{pos.symbol}: protective order status unavailable; exit postponed.")
+                        return False
+                exit_quotes = await self.broker.get_quotes([pos.instrument])
+                quote = exit_quotes.get(pos.symbol)
+                if quote is None or quote.bid is None or quote.bid <= 0:
+                    self.log("CRITICAL", "EXECUTION", "EXIT_NO_BID", f"{pos.symbol}: fresh bid unavailable; refusing blind exit submission.")
+                    return False
+                # Cancel the exchange SL before submitting a separate sell.
                 if pos.sl_order:
                     cancel_ack = await self.om.cancel(s, pos.sl_order)
                     sl_state = await self.om.sync_order(s, pos.sl_order, now)
@@ -1226,12 +1277,6 @@ class TradingEngine:
                                  f"{pos.symbol}: cancel_ack={cancel_ack}, broker SL state={sl_state.status.value}; exit postponed to prevent double-sell.")
                         return False
                     pos.sl_order = None
-                # 2. market sell
-                exit_quotes = await self.broker.get_quotes([pos.instrument])
-                quote = exit_quotes.get(pos.symbol)
-                if quote is None or quote.bid is None or quote.bid <= 0:
-                    self.log("CRITICAL", "EXECUTION", "EXIT_NO_BID", f"{pos.symbol}: fresh bid unavailable; refusing blind exit submission.")
-                    return False
                 placed = await self.om.place_exit(s, now.date().isoformat(), pos.entry_ref, pos.symbol,
                                                   pos.qty, exchange, reason, quote.bid,
                                                   tick=pos.instrument.tick_size)

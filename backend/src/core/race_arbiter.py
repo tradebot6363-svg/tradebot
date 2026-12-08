@@ -73,13 +73,11 @@ class RaceArbiter:
 
     def is_within_window(self, time_str: str) -> bool:
         """
-        True if 'HH:MM' / 'HH:MM:SS' lies in [window_start, window_end].
-        Seconds are honoured: with a 09:15-09:20 window, 09:20:00 is the last
-        accepted instant and 09:20:01..09:20:59 are rejected
-        (the old HH:MM-only compare accepted the whole 09:20 minute).
+        True if the time lies in [window_start, window_end). The end instant
+        is reserved for cancelling entries and attempting position exits.
         """
         t = self._to_seconds(time_str)
-        return self._to_seconds(self._window_start) <= t <= self._to_seconds(self._window_end)
+        return self._to_seconds(self._window_start) <= t < self._to_seconds(self._window_end)
 
     @property
     def has_winner(self) -> bool:

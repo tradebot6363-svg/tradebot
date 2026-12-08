@@ -91,7 +91,7 @@ def test_dynamic_race_arbiter_window():
     assert arbiter.is_within_window("09:29:59") is False
     assert arbiter.is_within_window("09:30:00") is True
     assert arbiter.is_within_window("09:45:12") is True
-    assert arbiter.is_within_window("10:00:00") is True
+    assert arbiter.is_within_window("10:00:00") is False
     assert arbiter.is_within_window("10:01:00") is False
 
     # Dynamically change window
