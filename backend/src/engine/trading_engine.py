@@ -28,7 +28,7 @@ from src.brokers.base import IBrokerAdapter
 from src.brokers.models import BrokerOrderStatus, InstrumentInfo, Quote
 from src.core.calendar import is_trading_day
 from src.core.charges import round_trip_charges, partial_exit_charges
-from src.core.clock import IClock
+from src.core.clock import IClock, IST
 from src.core.entry_guard import EntryGuard
 from src.core.fsm import BotLifecycleFSM, BotState
 from src.core.multi_strike import MultiStrikeSelector, StrikePoolConfig
@@ -624,6 +624,24 @@ class TradingEngine:
     # =================================================================== day roll
     async def _new_day(self, now: datetime) -> None:
         d = now.date()
+        params = self.get_params()
+        w_start = params.get("trigger_window_start", self.settings.schedule.trigger_window_start)
+        w_end = params.get("trigger_window_end", self.settings.schedule.trigger_window_end)
+        async with self.session_factory() as s:
+            entries = await OrderRepository.count_entry_orders(s, d.isoformat())
+            open_rows = await PositionRepository.get_open_all(s)
+            window_traded = await OrderRepository.has_entry_for_window(s, d.isoformat(), w_start, w_end)
+            prior_entries = await OrderRepository.list_entry_orders_for_date(s, d.isoformat())
+
+        last_cutoff: Optional[int] = None
+        for o in prior_entries:
+            if o.status == "CANCELLED" and int(o.filled_quantity or 0) == 0:
+                continue
+            if o.submitted_at is not None:
+                sub = o.submitted_at.astimezone(IST) if o.submitted_at.tzinfo else o.submitted_at.replace(tzinfo=IST)
+                sec = RaceArbiter._to_seconds(sub.strftime("%H:%M:%S"))
+                last_cutoff = max(last_cutoff or 0, sec)
+
         nxt = {BotState.MONITORING_EOD: BotState.ARCHIVING_AND_BACKUP, BotState.ARCHIVING_AND_BACKUP: BotState.SYSTEM_IDLE,
                BotState.SYSTEM_IDLE: BotState.WAITING_FOR_INPUT}
         if not self.killed:
@@ -637,24 +655,9 @@ class TradingEngine:
         self.guard.max_trades_per_day = None
         self.guard.reset_for_new_day()
         self._kill_switch_sealed = False
-        self._last_trade_cutoff_sec = None
+        self._last_trade_cutoff_sec = last_cutoff
         self.paused = False
-        params = self.get_params()
-        w_start = params.get("trigger_window_start", self.settings.schedule.trigger_window_start)
-        w_end = params.get("trigger_window_end", self.settings.schedule.trigger_window_end)
         self.arbiter.set_window(w_start, w_end)
-        async with self.session_factory() as s:
-            entries = await OrderRepository.count_entry_orders(s, d.isoformat())
-            open_rows = await PositionRepository.get_open_all(s)
-            window_traded = await OrderRepository.has_entry_for_window(s, d.isoformat(), w_start, w_end)
-            prior_entries = await OrderRepository.list_entry_orders_for_date(s, d.isoformat())
-        for o in prior_entries:
-            if o.status == "CANCELLED" and int(o.filled_quantity or 0) == 0:
-                continue
-            if o.submitted_at is not None:
-                sub = o.submitted_at.astimezone(IST) if o.submitted_at.tzinfo else o.submitted_at.replace(tzinfo=IST)
-                sec = RaceArbiter._to_seconds(sub.strftime("%H:%M:%S"))
-                self._last_trade_cutoff_sec = max(self._last_trade_cutoff_sec or 0, sec)
         # a restart must never create a second entry in an already-traded window
         self.guard.seed(entries, position_open=bool(open_rows), window_traded=window_traded)
         # Always perform broker reconciliation on process/day startup, even after the

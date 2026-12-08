@@ -383,6 +383,8 @@ async def test_restart_allows_newly_replaced_window_and_blocks_old_traded_window
     h2.set_chain(ce=127)
     await h2.engine.initialize()
     await h2.at(9, 21, 0)
+    assert not any(e[2] == "STEP_FAILED" for e in h2.logs), h2.logs
+    assert h2.engine._last_trade_cutoff_sec is not None
     await h2.at(9, 22, 0)
     await h2.at(9, 22, 1)
     h2.data.opt["NIFTY25050CE"] = D("128")
