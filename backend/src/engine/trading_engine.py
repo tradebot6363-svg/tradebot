@@ -306,6 +306,7 @@ class TradingEngine:
             window_skip_reasons = {
                 "Started after the trigger window - no session today",
                 "Market open could not be captured inside the trigger window",
+                "Saved market open restored; trigger window has ended",
             }
             if session_is_open and ctx and ctx.skip_reason in window_skip_reasons:
                 ctx.skip_reason = None
@@ -597,7 +598,11 @@ class TradingEngine:
             return
         if not ctx.open_captured and not ctx.positions:
             if t > window_end_t:
-                ctx.skip_reason = "Market open could not be captured inside the trigger window"
+                ctx.skip_reason = (
+                    "Saved market open restored; trigger window has ended"
+                    if self.state.get("spot_open") is not None
+                    else "Market open could not be captured inside the trigger window"
+                )
                 return
             await self._capture_open(now, quotes)
             if not ctx.open_captured:
@@ -632,6 +637,7 @@ class TradingEngine:
             open_rows = await PositionRepository.get_open_all(s)
             window_traded = await OrderRepository.has_entry_for_window(s, d.isoformat(), w_start, w_end)
             prior_entries = await OrderRepository.list_entry_orders_for_date(s, d.isoformat())
+            saved_open = await MarketOpenRepository.get(s, d.isoformat())
 
         last_cutoff: Optional[int] = None
         for o in prior_entries:
@@ -652,6 +658,13 @@ class TradingEngine:
                     self.fsm.transition_to(nxt[cur], reason="New trading day")
         self.ctx = DayContext(d, is_trading_day(d))
         self.selector = None
+        # Restore for display only: a saved open must not bypass session setup,
+        # instrument resolution, the trigger window, or reconciliation.
+        self.state["spot_open"] = float(saved_open.spot_open) if saved_open and saved_open.spot_open > 0 else None
+        self.state["spot_price"] = None
+        self.state["bias"] = "NEUTRAL"
+        self.state["bias_rationale"] = "Waiting for the market open"
+        self.state["pool"] = None
         self.arbiter.reset_for_new_day()
         self.guard.max_trades_per_day = None
         self.guard.reset_for_new_day()

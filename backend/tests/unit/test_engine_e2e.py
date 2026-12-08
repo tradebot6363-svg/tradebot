@@ -322,6 +322,22 @@ async def test_restart_cannot_create_second_entry():
         assert await OrderRepository.count_entry_orders(s, h.today.isoformat()) == 1
 
 
+async def test_restart_after_window_restores_saved_open_for_display():
+    h = Harness(trading_day())
+    h.set_chain()
+    await h.engine.initialize()
+    await h.at(9, 15)
+    assert h.state["spot_open"] == float(SPOT_OPEN)
+
+    restarted = Harness(h.today)
+    await restarted.engine.initialize()
+    await restarted.at(10, 21)
+    assert restarted.state["spot_open"] == float(SPOT_OPEN)
+    assert restarted.engine.ctx.open_captured is False
+    assert restarted.engine.selector is None
+    assert restarted.engine.ctx.skip_reason == "Saved market open restored; trigger window has ended"
+
+
 async def test_rejected_entry_returns_the_trade():
     h = Harness(trading_day())
     h.data.spot = D("25020")
