@@ -24,8 +24,11 @@ def _engine():
 async def trigger_kill_switch(reason: str = "Manual Emergency Kill-Switch Activated"):
     logger.critical("EMERGENCY KILL-SWITCH TRIGGERED: %s", reason)
     result = await _engine().kill_switch(reason)
-    return {"status": result["status"], "action": "; ".join(result["actions"]) or "No open orders or positions.",
-            "position_open": result["position_open"], "reason": reason}
+    return {"status": result["status"], "actions": result["actions"],
+            "action": "; ".join(result["actions"]) or "No tracked orders or positions.",
+            "position_open": result["position_open"],
+            "entry_order_unresolved": result["entry_order_unresolved"],
+            "reconciliation_required": result["reconciliation_required"], "reason": reason}
 
 
 @router.post("/reset-kill-switch")

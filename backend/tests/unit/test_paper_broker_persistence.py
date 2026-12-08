@@ -58,3 +58,19 @@ def test_failed_persistence_blocks_further_use_until_restart():
         assert len(await restarted.get_order_book()) == 1
         await db.dispose()
     asyncio.run(run())
+
+
+def test_resting_paper_sells_cannot_both_fill_one_position():
+    async def run():
+        broker = PaperBrokerAdapter(global_settings.paper_engine)
+        await broker.on_market_data({"NIFTYCE": Quote("NIFTYCE", Decimal("100"))})
+        await broker.place_order(BrokerOrderRequest("NIFTYCE", "NFO", BrokerOrderSide.BUY, 65,
+                                                    BrokerOrderType.LIMIT, Decimal("101")))
+        req = lambda: BrokerOrderRequest("NIFTYCE", "NFO", BrokerOrderSide.SELL, 65,
+                                        BrokerOrderType.SL_LIMIT, Decimal("79"), Decimal("80"))
+        first, second = await broker.place_order(req()), await broker.place_order(req())
+        await broker.on_market_data({"NIFTYCE": Quote("NIFTYCE", Decimal("80"))})
+        assert (await broker.get_order_status(first.order_id)).status.value == "COMPLETE"
+        assert (await broker.get_order_status(second.order_id)).status.value == "REJECTED"
+        assert await broker.get_positions() == []
+    asyncio.run(run())

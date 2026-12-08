@@ -78,6 +78,22 @@ class StartupReconciler:
                                 if o.status in ACTIVE_BROKER_STATES and oid not in local_by_broker_id]
         missing_broker_orders = [o for oid, o in local_by_broker_id.items() if oid not in broker_order_ids]
         ambiguous_local_orders = [o for o in db_orders if not o.broker_order_id and o.status in ACTIVE_DB_STATES]
+        mismatched_orders = []
+        for oid in local_by_broker_id.keys() & broker_order_ids.keys():
+            local, remote = local_by_broker_id[oid], broker_order_ids[oid]
+            differences = []
+            if remote.status not in ACTIVE_BROKER_STATES or remote.status == BrokerOrderStatus.UNKNOWN:
+                differences.append("broker order is terminal or unknown")
+            if local.instrument_symbol.upper() != remote.tradingsymbol.upper():
+                differences.append("symbol")
+            if local.exchange and local.exchange.upper() != remote.exchange.upper():
+                differences.append("exchange")
+            if local.side.upper() != remote.transaction_type.value:
+                differences.append("side")
+            if int(local.quantity) != int(remote.quantity):
+                differences.append("quantity")
+            if differences:
+                mismatched_orders.append({"order_id": oid, "differences": differences})
 
         # A live position may have exactly one active protective SL. More than one can over-exit.
         active_sl_by_symbol = defaultdict(list)
@@ -96,7 +112,7 @@ class StartupReconciler:
         # uninitialised variable or silently discard offsetting broker rows.
         broker_positions = list(broker_by_key.values())
         mismatch = bool(untracked or missing or quantity_mismatch or orphan_broker_orders or
-                        missing_broker_orders or ambiguous_local_orders or duplicate_protective_orders or duplicate_db_positions)
+                        missing_broker_orders or ambiguous_local_orders or mismatched_orders or duplicate_protective_orders or duplicate_db_positions)
         status = "RECONCILIATION_MISMATCH" if mismatch else (
             "RECONCILED_FLAT" if not broker_positions and not db_positions and not active_broker_orders and not db_orders
             else "RECONCILED_TRACKED")
@@ -113,6 +129,7 @@ class StartupReconciler:
             "orphan_broker_orders": orphan_broker_orders,
             "missing_broker_orders": missing_broker_orders,
             "ambiguous_local_orders": ambiguous_local_orders,
+            "mismatched_orders": mismatched_orders,
             "duplicate_protective_orders": duplicate_protective_orders,
             "duplicate_db_positions": duplicate_db_positions,
             "reconciled_at": trading_date,

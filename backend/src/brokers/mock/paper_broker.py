@@ -205,6 +205,11 @@ class PaperBrokerAdapter(IBrokerAdapter):
         qty = req.quantity
         value = price * qty
         pos = self._positions.get(req.tradingsymbol)
+        if req.transaction_type == BrokerOrderSide.SELL and (pos is None or pos.quantity < qty):
+            # Another resting sell may have filled since this order was accepted.
+            # Never invent cash or a short sale in the long-only paper account.
+            order.status = BrokerOrderStatus.REJECTED
+            return
         if req.transaction_type == BrokerOrderSide.BUY:
             self._cash -= value
             if pos:
@@ -278,7 +283,7 @@ class PaperBrokerAdapter(IBrokerAdapter):
     async def get_order_status(self, order_id: str) -> OrderStatusInfo:
         o = self._orders.get(order_id)
         if o is None:
-            return OrderStatusInfo(order_id, BrokerOrderStatus.REJECTED, message="unknown order")
+            return OrderStatusInfo(order_id, BrokerOrderStatus.UNKNOWN, message="paper order not found")
         return OrderStatusInfo(order_id, o.status, o.filled_qty, o.average_price)
 
     @_durable_operation()

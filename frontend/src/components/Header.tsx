@@ -46,7 +46,7 @@ export const Header: React.FC<HeaderProps> = ({ state, isConnected, theme, onTog
   };
 
   const handleManualSquareOff = async () => {
-    if (confirm('Square off active position at market immediately?')) {
+    if (confirm('Attempt to close all positions tracked by the engine? Exit orders may not fill immediately.')) {
       try {
         const res = await apiFetch('/api/control/square-off', { method: 'POST' });
         const data = await res.json();
@@ -60,7 +60,7 @@ export const Header: React.FC<HeaderProps> = ({ state, isConnected, theme, onTog
   };
 
   const handleKillSwitch = async () => {
-    if (confirm('🛑 EMERGENCY KILL SWITCH: Are you sure? All orders will cancel and open positions will be squared off instantly.')) {
+    if (confirm('Activate the emergency kill switch? The bot will pause entries and attempt to cancel its pending entry and close tracked positions. Check the broker for confirmation.')) {
       try {
         const res = await apiFetch('/api/control/kill-switch', { method: 'POST' });
         const data = await res.json();

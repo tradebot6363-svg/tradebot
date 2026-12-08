@@ -197,6 +197,17 @@ class TradingEngine:
         self._lease_owner_id: Optional[str] = None
         self._fencing_token: Optional[int] = None
         self._last_trade_cutoff_sec: Optional[int] = None
+        self._uncertain_positions: set[int] = set()
+
+    def _lock_uncertain_fill(self, symbol: str, position_id: Optional[int] = None) -> None:
+        self._manual_entry_lock = True
+        self._reconciliation_status = "FILL_DETAILS_UNKNOWN"
+        if self.ctx:
+            self.ctx.untracked_position = True
+        if position_id is not None:
+            self._uncertain_positions.add(position_id)
+        self.log("CRITICAL", "RECON", "FILL_DETAILS_UNKNOWN",
+                 f"{symbol}: broker fill quantity or price is missing; reconcile before further actions.")
 
     def _on_ambiguous_submission(self) -> None:
         self._manual_entry_lock = True
@@ -1031,7 +1042,10 @@ class TradingEngine:
         async with self.session_factory() as s:
             info = await self.om.sync_order(s, pend.placed, now)
             if info.status == BrokerOrderStatus.COMPLETE:
-                await self._open_position(s, now, pend, info.average_price, info.filled_qty or pend.qty)
+                if not info.average_price or info.average_price <= 0 or info.filled_qty <= 0:
+                    self._lock_uncertain_fill(pend.instrument.tradingsymbol)
+                    return
+                await self._open_position(s, now, pend, info.average_price, info.filled_qty)
                 return
             if info.status == BrokerOrderStatus.PARTIALLY_FILLED and info.filled_qty > 0:
                 # Cancel the unfilled remainder, then protect the broker-confirmed filled quantity.
@@ -1078,9 +1092,10 @@ class TradingEngine:
 
     async def _open_position(self, s, now: datetime, pend: PendingEntry, avg_price: Optional[Decimal], qty: int) -> None:
         ctx = self.ctx
-        entry = avg_price if avg_price else pend.trigger_ltp
-        if not avg_price:
-            self.log("WARNING", "EXECUTION", "FILL_PRICE_UNKNOWN", "Broker gave no average price; using trigger LTP for SL/target.")
+        if avg_price is None or avg_price <= 0 or qty <= 0 or qty > pend.qty:
+            self._lock_uncertain_fill(pend.instrument.tradingsymbol)
+            return
+        entry = avg_price
         risk = self._make_risk(entry, qty, ctx.params)
         row = await PositionRepository.open_position(
             s, trading_date=now.date().isoformat(), symbol=pend.instrument.tradingsymbol, quantity=qty,
@@ -1112,6 +1127,8 @@ class TradingEngine:
         pos = pos or self.ctx.position
         if pos is None:
             return
+        if pos.db_id in self._uncertain_positions:
+            return
         q = quotes.get(pos.symbol)
         if q:
             pos.last_ltp = q.ltp
@@ -1121,7 +1138,10 @@ class TradingEngine:
             async with self.session_factory() as s:
                 info = await self.om.sync_order(s, pos.sl_order, now)
             if info.status == BrokerOrderStatus.COMPLETE:
-                await self._finalize_exit(now, info.average_price or pos.risk.current_stop_loss, "EXCHANGE_SL", pos)
+                if not info.average_price or info.average_price <= 0 or info.filled_qty != pos.qty:
+                    self._lock_uncertain_fill(pos.symbol, pos.db_id)
+                    return
+                await self._finalize_exit(now, info.average_price, "EXCHANGE_SL", pos)
                 return
         if now.time() >= sq_t:
             await self._exit(now, "AUTO_SQUAREOFF", pos)
@@ -1182,7 +1202,7 @@ class TradingEngine:
 
     async def _exit(self, now: datetime, reason: str, position: Optional[ActivePosition] = None) -> bool:
         pos = position or self.ctx.position
-        if pos is None or pos.exiting:
+        if pos is None or pos.exiting or pos.db_id in self._uncertain_positions:
             return False
         if pos.last_exit_attempt and (now - pos.last_exit_attempt).total_seconds() < 5:
             return False
@@ -1196,7 +1216,10 @@ class TradingEngine:
                     cancel_ack = await self.om.cancel(s, pos.sl_order)
                     sl_state = await self.om.sync_order(s, pos.sl_order, now)
                     if sl_state.status == BrokerOrderStatus.COMPLETE:
-                        await self._finalize_exit(now, sl_state.average_price or pos.risk.current_stop_loss, "EXCHANGE_SL", pos)
+                        if not sl_state.average_price or sl_state.average_price <= 0 or sl_state.filled_qty != pos.qty:
+                            self._lock_uncertain_fill(pos.symbol, pos.db_id)
+                            return False
+                        await self._finalize_exit(now, sl_state.average_price, "EXCHANGE_SL", pos)
                         return True
                     if sl_state.status not in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
                         self.log("CRITICAL", "EXECUTION", "SL_CANCEL_UNCONFIRMED",
@@ -1213,6 +1236,10 @@ class TradingEngine:
                                                   pos.qty, exchange, reason, quote.bid,
                                                   tick=pos.instrument.tick_size)
                 if placed is None:
+                    if self._manual_entry_lock or self.ctx.untracked_position:
+                        self.log("CRITICAL", "EXECUTION", "EXIT_OUTCOME_UNKNOWN",
+                                 f"{pos.symbol}: exit outcome is uncertain; protection changes blocked pending reconciliation.")
+                        return False
                     self.log("CRITICAL", "EXECUTION", "EXIT_REJECTED", f"{pos.symbol}: exit order rejected ({reason}); will retry.")
                     await self._notify(f"TradeBot: EXIT FAILED for {pos.symbol} ({reason}) - retrying")
                     await self._restore_sl(s, now, pos, exchange)
@@ -1221,7 +1248,10 @@ class TradingEngine:
                 for _ in range(10):
                     info = await self.om.sync_order(s, placed, now)
                     if info.status == BrokerOrderStatus.COMPLETE:
-                        price = info.average_price or pos.last_ltp
+                        if not info.average_price or info.average_price <= 0 or info.filled_qty != pos.qty:
+                            self._lock_uncertain_fill(pos.symbol, pos.db_id)
+                            return False
+                        price = info.average_price
                         break
                     if info.status in (BrokerOrderStatus.REJECTED, BrokerOrderStatus.CANCELLED, BrokerOrderStatus.UNKNOWN):
                         break
@@ -1291,8 +1321,11 @@ class TradingEngine:
                         self.log("CRITICAL", "EXECUTION", "POSITION_SIGN_MISMATCH", f"Unexpected short broker quantity {residual} for {pos.symbol}; manual reconciliation required.")
                         return False
                     if residual == 0:
+                        if not cumulative_qty or not cumulative_avg or cumulative_avg <= 0:
+                            self._lock_uncertain_fill(pos.symbol, pos.db_id)
+                            return False
                         pos.qty = 0
-                        await self._finalize_exit(now, terminal.average_price or cumulative_avg or pos.last_ltp, reason, pos)
+                        await self._finalize_exit(now, cumulative_avg, reason, pos)
                         return True
                     pos.qty = residual
                     self.log("CRITICAL", "EXECUTION", "EXIT_RESIDUAL", f"{pos.symbol}: broker confirms {residual} residual units; restoring protection.")
@@ -1378,6 +1411,8 @@ class TradingEngine:
 
     async def manual_square_off(self) -> Dict[str, Any]:
         async with self._lock:
+            if self.ctx and self.ctx.untracked_position and not self.ctx.positions:
+                return {"status": "BLOCKED", "message": "Broker state is unresolved; check broker positions and reconcile before square-off."}
             if not self.ctx or not self.ctx.positions:
                 return {"status": "NOOP", "message": "No active positions to square off."}
             now = self.clock.now()
@@ -1451,8 +1486,12 @@ class TradingEngine:
             await self._publish()
             still_pending = bool(self.ctx and self.ctx.pending)
             still_open = bool(self.ctx and self.ctx.positions)
-            return {"status": "ACTIVE" if (still_pending or still_open) else "STOPPED", "actions": actions,
-                    "position_open": still_open, "entry_order_unresolved": still_pending}
+            unresolved = bool(self.ctx and self.ctx.untracked_position)
+            if unresolved:
+                actions.append("Broker state is unresolved; verify positions and orders directly")
+            return {"status": "ACTIVE" if (still_pending or still_open or unresolved) else "STOPPED", "actions": actions,
+                    "position_open": still_open, "entry_order_unresolved": still_pending,
+                    "reconciliation_required": unresolved}
 
     async def reset_kill_switch(self) -> Dict[str, Any]:
         async with self._lock:
