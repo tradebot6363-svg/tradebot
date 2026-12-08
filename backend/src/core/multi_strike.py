@@ -301,7 +301,7 @@ class MultiStrikeSelector:
         if not self.arbiter.is_within_window(now.strftime("%H:%M:%S")):
             self._status[symbol] = "OUTSIDE WINDOW"
             return None
-        if self.winner_symbol is not None and self.guard.trades_today >= self.guard.max_trades_per_day:
+        if self.winner_symbol is not None and not self.guard.more_trades_allowed:
             self._status[symbol] = "LOCKED OUT"
             return None
 
@@ -426,23 +426,33 @@ class MultiStrikeSelector:
 
     # ---- after the trade ---------------------------------------------------
     def on_trade_closed(self, now: datetime) -> None:
-        """Call when the position is fully exited (target / SL / square-off)."""
+        """Call when the position is fully exited (target / SL / square-off). Current window stays sealed."""
         self.guard.on_position_closed(now)
-        # Every strike must show a NON-qualifying tick before it may fire again.
         for sym in self._armed:
             self._armed[sym] = False
         self.winner_symbol = None
-        if self.guard.more_trades_allowed:
-            self.arbiter.reopen()
-            for sym in self._status:
-                self._status[sym] = "WAITING RE-ARM"
-        else:
-            self.arbiter.seal_window()
+        self.arbiter.seal_window()
+        for sym in self._status:
+            self._status[sym] = "LOCKED OUT"
+
+    def on_window_replaced(self) -> None:
+        """Reset signal/confirmation streaks cleanly when a new trigger window replaces the prior one."""
+        self.winner_symbol = None
+        self._opposite_confirms.clear()
+        self._opposite_confirmation_counts.clear()
+        self._opposite_confirmation_at.clear()
+        for sym, eng in self._engines.items():
+            eng.reset_confirmations()
+            self._armed[sym] = True
+            if sym in self._status and self._status[sym] not in ("DISABLED", "UNAVAILABLE"):
+                self._status[sym] = "TRACKING"
+        self.arbiter.reopen()
 
     def restore_after_restart(self, trades_today: int, position_open: bool, entry_pending: bool = False,
-                              last_exit_at: Optional[datetime] = None, now: Optional[datetime] = None) -> None:
-        """Re-seed from DB + broker so a restart can never create a second entry."""
-        self.guard.seed(trades_today, position_open, entry_pending, last_exit_at)
+                              last_exit_at: Optional[datetime] = None, now: Optional[datetime] = None,
+                              window_traded: Optional[bool] = None) -> None:
+        """Re-seed from DB + broker so a restart can never create a second entry in the same window."""
+        self.guard.seed(trades_today, position_open, entry_pending, last_exit_at, window_traded=window_traded)
         if not self.guard.can_enter(now or datetime.now()).allowed:  # engine always passes an IST 'now'
             self.arbiter.seal_window()
 
@@ -474,7 +484,9 @@ class MultiStrikeSelector:
             "spot_ltp": float(self.spot_ltp) if self.spot_ltp is not None else None,
             "direction": self.direction().value,
             "trades_today": self.guard.trades_today,
-            "max_trades_per_day": self.guard.max_trades_per_day,
+            "window_start": self.arbiter.window_start,
+            "window_end": self.arbiter.window_end,
+            "window_traded": self.guard.window_traded,
             "guard_state": self.guard.state.value,
             "ce": [row(s) for s in self.config.ce_slots],
             "pe": [row(s) for s in self.config.pe_slots],

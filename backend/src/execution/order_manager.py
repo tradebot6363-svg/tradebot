@@ -53,7 +53,8 @@ class OrderExecutionManager:
     # ------------------------------------------------------------------ helpers
     async def _submit(self, session: AsyncSession, key: str, trading_date: str, purpose: str, symbol: str,
                       side: BrokerOrderSide, qty: int, req: BrokerOrderRequest, order_type_label: str,
-                      attempts: int) -> Optional[PlacedOrder]:
+                      attempts: int, trigger_window_start: Optional[str] = None,
+                      trigger_window_end: Optional[str] = None) -> Optional[PlacedOrder]:
         if not await self._validate_lease():
             logger.critical("Broker submission blocked: engine lease/fencing token is no longer current")
             return None
@@ -61,7 +62,8 @@ class OrderExecutionManager:
             idempotency_key=key, trading_date=trading_date, instrument_symbol=symbol, order_purpose=purpose,
             side=side.value, quantity=qty, order_type=order_type_label, limit_price=req.price,
             trigger_price=req.trigger_price, status="SUBMITTED", trading_mode=self.trading_mode,
-            broker_name=self.broker_name, exchange=req.exchange))
+            broker_name=self.broker_name, exchange=req.exchange,
+            trigger_window_start=trigger_window_start, trigger_window_end=trigger_window_end))
         # A transport exception is ambiguous: the broker may have accepted the order.
         # Persist UNKNOWN and NEVER automatically resubmit it. Reconcile by broker order book.
         res = None
@@ -89,12 +91,22 @@ class OrderExecutionManager:
     # ------------------------------------------------------------------ entry
     async def execute_entry(self, session: AsyncSession, trading_date: str, symbol: str, quantity: int,
                             order_type_str: str, trigger_ltp: Decimal, buffer_points: Decimal,
-                            exchange: str, max_entries: int, tick: Decimal = Decimal("0.05")) -> Optional[PlacedOrder]:
+                            exchange: str, max_entries: Optional[int] = None,
+                            tick: Decimal = Decimal("0.05"), window_start: Optional[str] = None,
+                            window_end: Optional[str] = None) -> Optional[PlacedOrder]:
         """
-        Safety net behind the EntryGuard: refuses when the DB already holds `max_entries` live (non-rejected)
-        entry orders today, so even a crash/restart cannot create an extra entry.
+        Safety net behind EntryGuard: refuses when the DB already holds an active/filled
+        entry order for the current trigger window (max 1 trade per window), or when an
+        explicit daily max_entries cap is supplied and reached.
         """
-        if await OrderRepository.count_entry_orders(session, trading_date) >= max_entries:
+        if window_start and window_end:
+            if await OrderRepository.has_entry_for_window(session, trading_date, window_start, window_end):
+                logger.warning(
+                    "Idempotency guard: window %s-%s already has an entry on %s; skipping.",
+                    window_start, window_end, trading_date,
+                )
+                return None
+        if max_entries is not None and await OrderRepository.count_entry_orders(session, trading_date) >= max_entries:
             logger.warning("Idempotency guard: entry limit already reached for %s; skipping.", trading_date)
             return None
         seq = await OrderRepository.count_entry_orders(session, trading_date, include_rejected=True) + 1
@@ -105,7 +117,8 @@ class OrderExecutionManager:
         req = BrokerOrderRequest(tradingsymbol=symbol, exchange=exchange, transaction_type=BrokerOrderSide.BUY,
                                  quantity=quantity, order_type=otype, price=price, tag="tradebot_entry")
         return await self._submit(session, f"{trading_date}_ENTRY_{seq}", trading_date, "ENTRY", symbol,
-                                  BrokerOrderSide.BUY, quantity, req, order_type_str, self.max_retries)
+                                  BrokerOrderSide.BUY, quantity, req, order_type_str, self.max_retries,
+                                  trigger_window_start=window_start, trigger_window_end=window_end)
 
     # ------------------------------------------------------------------ exchange stop-loss
     async def place_exchange_stop_loss(self, session: AsyncSession, trading_date: str, entry_ref: int, symbol: str,

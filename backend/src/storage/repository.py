@@ -147,6 +147,48 @@ class OrderRepository:
         return int((await session.execute(stmt)).scalar_one())
 
     @staticmethod
+    async def list_entry_orders_for_date(session: AsyncSession, trading_date: str) -> List[Order]:
+        stmt = select(Order).where(
+            Order.trading_date == trading_date,
+            Order.order_purpose == "ENTRY",
+            Order.status != "REJECTED",
+        ).order_by(Order.id)
+        return list((await session.execute(stmt)).scalars().all())
+
+    @staticmethod
+    async def has_entry_for_window(
+        session: AsyncSession,
+        trading_date: str,
+        window_start: str,
+        window_end: str,
+    ) -> bool:
+        """
+        True if an ENTRY order (other than definitively REJECTED or unfilled CANCELLED)
+        has already been recorded for (window_start, window_end) on trading_date.
+        For legacy rows without trigger_window_* columns, falls back to submitted_at inside [start, end].
+        """
+        import zoneinfo
+        from src.core.race_arbiter import RaceArbiter
+
+        orders = await OrderRepository.list_entry_orders_for_date(session, trading_date)
+        ist = zoneinfo.ZoneInfo("Asia/Kolkata")
+        w_start = RaceArbiter._to_seconds(window_start)
+        w_end = RaceArbiter._to_seconds(window_end)
+        for o in orders:
+            if o.status == "CANCELLED" and int(o.filled_quantity or 0) == 0:
+                continue
+            if o.trigger_window_start and o.trigger_window_end:
+                if o.trigger_window_start == window_start and o.trigger_window_end == window_end:
+                    return True
+                continue
+            if o.submitted_at is not None:
+                sub = o.submitted_at.astimezone(ist) if o.submitted_at.tzinfo else o.submitted_at.replace(tzinfo=ist)
+                sub_sec = RaceArbiter._to_seconds(sub.strftime("%H:%M:%S"))
+                if w_start <= sub_sec <= w_end:
+                    return True
+        return False
+
+    @staticmethod
     async def update_order_status(
         session: AsyncSession,
         order_id: int,

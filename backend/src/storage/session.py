@@ -138,6 +138,8 @@ async def init_db() -> None:
                         ("instrument_token", "BIGINT"), ("trading_mode", "VARCHAR(16) NOT NULL DEFAULT 'PAPER'"),
                         ("filled_quantity", "INTEGER NOT NULL DEFAULT 0"),
                         ("average_fill_price", "NUMERIC(10,2)"),
+                        ("trigger_window_start", "VARCHAR(8)"),
+                        ("trigger_window_end", "VARCHAR(8)"),
                     ],
                     "positions": [
                         ("exchange", "VARCHAR(16)"), ("instrument_token", "BIGINT"),

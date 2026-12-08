@@ -23,7 +23,9 @@ export interface PoolSnapshot {
   spot_ltp: number | null;
   direction: string;
   trades_today: number;
-  max_trades_per_day: number;
+  window_start?: string;
+  window_end?: string;
+  window_traded?: boolean;
   guard_state: string;
   ce: PoolRow[];
   pe: PoolRow[];

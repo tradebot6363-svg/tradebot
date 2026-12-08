@@ -211,6 +211,8 @@ class Order(Base):
     trading_mode: Mapped[str] = mapped_column(String(16), default="PAPER", nullable=False)
     filled_quantity: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     average_fill_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 2))
+    trigger_window_start: Mapped[Optional[str]] = mapped_column(String(8))
+    trigger_window_end: Mapped[Optional[str]] = mapped_column(String(8))
 
 class Fill(Base):
     __tablename__ = "fills"

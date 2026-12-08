@@ -129,22 +129,34 @@ def test_default_is_one_entry_per_day_even_after_exit():
         assert sel.on_option_tick(ce, D("150"), T(k)) is None
 
 
-def test_second_trade_requires_rearm_and_gap_when_enabled():
-    sel = make(max_trades=2); sel.guard.min_gap_seconds = 20
+def test_second_trade_requires_window_replacement_and_gap():
+    cfg = StrikePoolConfig(
+        ce_slots=[StrikeSlot(InstrumentSide.CE, o) for o in (250, 500, 50)],
+        pe_slots=[StrikeSlot(InstrumentSide.PE, o) for o in (-50, -100, -250)],
+        ce_default_average=D("100"), pe_default_average=D("95"),
+    )
+    sel = MultiStrikeSelector(
+        cfg,
+        RaceArbiter("09:15", "09:20"),
+        EntryGuard(max_trades_per_day=None, min_gap_seconds_between_entries=20, one_trade_per_window=True),
+    )
+    sel.start_session(D("25000"))
     open_all(sel); sel.on_spot_tick(D("25040"))
     confirm_opposite(sel, InstrumentSide.CE)
     ce = sel.config.ce_slots[0].symbol
     sel.on_option_tick(ce, D("101"), T(3)); assert sel.on_option_tick(ce, D("102"), T(4))
     sel.on_trade_closed(T(10))
-    # price never dipped below average -> same signal must NOT re-fire back-to-back
-    assert sel.on_option_tick(ce, D("103"), T(11)) is None
-    assert sel.on_option_tick(ce, D("104"), T(12)) is None
-    # setup breaks (LTP < average) -> re-armed
+    # Even after dips & re-qualifying ticks inside the SAME window, no second trade fires
     assert sel.on_option_tick(ce, D("99"), T(15)) is None
-    # qualifies again but only 20s after exit
-    assert sel.on_option_tick(ce, D("101"), T(20)) is None
+    assert sel.on_option_tick(ce, D("101"), T(25)) is None
+    assert sel.on_option_tick(ce, D("102"), T(35)) is None
+
+    # After replacing the window, cooldown since last exit is still enforced
+    sel.guard.on_window_replaced()
+    sel.on_window_replaced()
+    assert sel.on_option_tick(ce, D("101"), T(20)) is None   # within 20s cooldown (1/2)
     confirm_opposite(sel, InstrumentSide.CE, first_second=28)
-    sig = sel.on_option_tick(ce, D("102"), T(31))
+    sig = sel.on_option_tick(ce, D("102"), T(31))            # 2/2 after gap
     assert sig is not None
     assert sel.guard.trades_today == 2
 

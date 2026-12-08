@@ -57,7 +57,7 @@ export const ConditionMatrix: React.FC<Props> = ({ pool, message }) => {
   return (
     <div className="space-y-3">
       <div className="text-xs text-slate-400 mono">
-        Open {pool.spot_open ?? '--'} | Spot {pool.spot_ltp ?? '--'} | Direction {pool.direction} | Trades {pool.trades_today}/{pool.max_trades_per_day} | Guard {pool.guard_state}
+        Open {pool.spot_open ?? '--'} | Spot {pool.spot_ltp ?? '--'} | Direction {pool.direction} | Trades {pool.trades_today}{pool.window_start && pool.window_end ? ` | Window ${pool.window_start}–${pool.window_end}` : ''} | Guard {pool.guard_state}
       </div>
       <div className="text-xs text-slate-400">
         Matrix: the direction-aligned option must be Open &gt; Avg and LTP &gt; Avg; an opposite-side option must be Open &lt; Avg and LTP &lt; Avg.

@@ -5,6 +5,8 @@ from decimal import Decimal as D
 from pathlib import Path
 from typing import Dict, Iterable, List
 
+import pytest
+
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from config.settings import global_settings
@@ -289,10 +291,12 @@ def test_live_exchange_and_underlying_switch_reloads_without_restart(tmp_path):
     asyncio.run(scenario())
 
 
-def test_raising_max_trades_per_day_reopens_session_and_allows_next_trade(tmp_path):
+def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp_path):
     today = _trading_day()
 
     async def scenario():
+        from src.engine.trading_engine import TriggerWindowValidationError
+
         test_engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'multi_trades.db').as_posix()}")
         async with test_engine.begin() as conn:
             await conn.run_sync(models.Base.metadata.create_all)
@@ -316,7 +320,6 @@ def test_raising_max_trades_per_day_reopens_session_and_allows_next_trade(tmp_pa
         logs: List[tuple] = []
         params = {
             "lots": 1,
-            "max_trades_per_day": 1,
             "stop_loss_points": 20.0,
             "target_points": 40.0,
             "exchange": "NFO",
@@ -362,32 +365,49 @@ def test_raising_max_trades_per_day_reopens_session_and_allows_next_trade(tmp_pa
             )
             assert engine.guard.trades_today == 1
 
-            # Exit 1st trade via target hit (entry 126.25 + target 40 = 166.25) -> seals into MONITORING_EOD at 1/1
+            # Exit 1st trade via target hit (entry 126.25 + target 40 = 166.25) -> seals window into MONITORING_EOD
             data.opt["NIFTY25050CE"] = D("167")
             await at(9, 15, 4)
             assert engine.ctx.position is None
             assert engine.fsm.current_state == BotState.MONITORING_EOD
+            assert engine.guard.window_traded is True
+
+            # Live parameter reload (e.g. changing lots) does NOT reopen the already-traded window
+            params["lots"] = 2
+            applied = await engine.apply_live_params(dict(params))
+            assert applied is True
+            assert engine.fsm.current_state == BotState.MONITORING_EOD
 
             # Verify no SPOT_QUOTE_MISSING spam while waiting in MONITORING_EOD inside window
             before_logs = len(logs)
-            await at(9, 15, 5)
+            await at(9, 16, 0)
             assert not any(entry[2] == "SPOT_QUOTE_MISSING" for entry in logs[before_logs:])
 
-            # Operator raises Max Trades / Day from 1 -> 2 live
-            params["max_trades_per_day"] = 2
-            applied = await engine.apply_live_params(dict(params))
-            assert applied is True
-            assert engine.guard.max_trades_per_day == 2
+            # Option A validation: extending or overlapping the traded window fails
+            with pytest.raises(TriggerWindowValidationError):
+                await engine.update_trigger_window("09:15", "12:00")
+            with pytest.raises(TriggerWindowValidationError):
+                await engine.update_trigger_window("09:16", "11:45")
+            assert engine.fsm.current_state == BotState.MONITORING_EOD
+
+            # Valid Option A replacement: strictly future start (09:17 > 09:16)
+            params["trigger_window_start"] = "09:17"
+            params["trigger_window_end"] = "11:30"
+            assert await engine.update_trigger_window("09:17", "11:30") is True
+            assert engine.guard.window_traded is False
             assert engine.fsm.current_state == BotState.EVALUATING_TRIGGERS
 
-            # Re-arm (non-qualifying tick then 2 distinct qualifying ticks) for 2nd trade
-            data.opt["NIFTY25050CE"] = D("90")
-            await at(9, 16, 0)
+            # Before 09:17: waits cleanly without entering
             data.opt["NIFTY25050CE"] = D("127")
-            await at(9, 16, 1)
+            await at(9, 16, 30)
+            assert engine.ctx.position is None
+
+            # Inside 09:17-11:30: 2 consecutive qualifying ticks trigger Trade #2
+            data.opt["NIFTY25050CE"] = D("127")
+            await at(9, 17, 0)
             data.opt["NIFTY25050CE"] = D("128")
-            await at(9, 16, 2)
-            await at(9, 16, 3)
+            await at(9, 17, 1)
+            await at(9, 17, 2)
             assert engine.fsm.current_state == BotState.POSITION_ACTIVE, (
                 engine.fsm.current_state,
                 engine.guard.trades_today,
@@ -396,11 +416,12 @@ def test_raising_max_trades_per_day_reopens_session_and_allows_next_trade(tmp_pa
             )
             assert engine.guard.trades_today == 2
 
-            # Close 2nd trade (entry 128.25 + target 40 = 168.25) -> now 2/2, returns to MONITORING_EOD
+            # Close 2nd trade (entry 128.25 + target 40 = 168.25) -> window #2 sealed into MONITORING_EOD
             data.opt["NIFTY25050CE"] = D("169")
-            await at(9, 16, 5)
+            await at(9, 17, 5)
             assert engine.ctx.position is None
             assert engine.guard.trades_today == 2
+            assert engine.guard.window_traded is True
             assert engine.fsm.current_state == BotState.MONITORING_EOD
         finally:
             await test_engine.dispose()

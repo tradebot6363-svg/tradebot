@@ -353,3 +353,66 @@ async def test_late_start_after_window_does_nothing():
     await h.engine.initialize()
     await h.at(11, 0)
     assert h.engine.ctx.skip_reason and h.engine.ctx.position is None
+
+
+async def test_restart_allows_newly_replaced_window_and_blocks_old_traded_window():
+    h = Harness(trading_day())
+    h.data.spot = D("25020")
+    h.set_chain(ce=125)
+    await h.engine.initialize()
+    await h.at(8, 59)
+    await h.at(9, 0)
+    await h.at(9, 15, 0)
+    await h.at(9, 15, 1)
+    h.data.opt["NIFTY25050CE"] = D("126")
+    await h.at(9, 15, 2)
+    await h.at(9, 15, 3)
+    assert h.engine.ctx.position is not None
+    h.data.opt["NIFTY25050CE"] = D("167")
+    await h.at(9, 15, 4)                                        # trade #1 closed in 09:15-09:20
+    assert h.engine.guard.trades_today == 1
+
+    # Restart inside a newly configured future window (09:22-09:30): allowed to take 1 trade
+    h2 = Harness(h.today)
+    h2.engine.get_params = lambda: {
+        "lots": 1, "stop_loss_points": 20.0, "target_points": 40.0,
+        "exchange": "NFO", "underlying": "NIFTY", "strike_step": 50,
+        "trigger_window_start": "09:22", "trigger_window_end": "09:30",
+    }
+    h2.data.spot = D("25020")
+    h2.set_chain(ce=127)
+    await h2.engine.initialize()
+    await h2.at(9, 21, 0)
+    await h2.at(9, 22, 0)
+    await h2.at(9, 22, 1)
+    h2.data.opt["NIFTY25050CE"] = D("128")
+    await h2.at(9, 22, 2)
+    await h2.at(9, 22, 3)
+    assert h2.engine.ctx.position is not None
+    assert h2.engine.guard.trades_today == 2
+    async with AsyncSessionLocal() as s:
+        assert await OrderRepository.count_entry_orders(s, h.today.isoformat()) == 2
+
+
+async def test_saving_past_window_at_eod_keeps_today_sealed():
+    h = Harness(trading_day())
+    h.data.spot = D("25020")
+    h.set_chain(ce=125)
+    await h.engine.initialize()
+    await h.at(8, 59)
+    await h.at(9, 0)
+    await h.at(9, 15, 0)
+    await h.at(9, 15, 1)
+    h.data.opt["NIFTY25050CE"] = D("126")
+    await h.at(9, 15, 2)
+    await h.at(9, 15, 3)
+    assert h.engine.ctx.position is not None
+    h.data.opt["NIFTY25050CE"] = D("167")
+    await h.at(9, 15, 4)
+    assert h.engine.ctx.position is None
+    await h.at(14, 0, 0)
+    # Resetting 09:15-09:25 at 14:00 (already past) saves for tomorrow without reopening today
+    applied = await h.engine.update_trigger_window("09:15", "09:25")
+    assert applied is False
+    assert h.engine.fsm.current_state == BotState.MONITORING_EOD
+    assert h.engine.arbiter.is_sealed is True

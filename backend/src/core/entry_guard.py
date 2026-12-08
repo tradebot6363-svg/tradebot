@@ -35,15 +35,18 @@ class GuardDecision:
 class EntryGuard:
     def __init__(
         self,
-        max_trades_per_day: int = 1,
+        max_trades_per_day: Optional[int] = 1,
         min_gap_seconds_between_entries: int = 0,
+        one_trade_per_window: bool = False,
     ):
-        if max_trades_per_day < 1:
+        if max_trades_per_day is not None and max_trades_per_day < 1:
             raise ValueError("max_trades_per_day must be >= 1")
         self.max_trades_per_day = max_trades_per_day
         self.min_gap_seconds = max(0, int(min_gap_seconds_between_entries))
+        self.one_trade_per_window = one_trade_per_window or (max_trades_per_day is None)
         self.state = EntryState.IDLE
         self.trades_today = 0
+        self.window_traded = False
         self.last_exit_at: Optional[datetime] = None
 
     # ---- decision -------------------------------------------------------
@@ -52,7 +55,9 @@ class EntryGuard:
             return GuardDecision(False, "Entry order already pending")
         if self.state == EntryState.POSITION_OPEN:
             return GuardDecision(False, "Position already open")
-        if self.trades_today >= self.max_trades_per_day:
+        if self.one_trade_per_window and self.window_traded:
+            return GuardDecision(False, "Current trigger window already traded (max 1 trade per window)")
+        if self.max_trades_per_day is not None and self.trades_today >= self.max_trades_per_day:
             return GuardDecision(
                 False, f"Max trades per day reached ({self.trades_today}/{self.max_trades_per_day})"
             )
@@ -66,31 +71,43 @@ class EntryGuard:
 
     @property
     def more_trades_allowed(self) -> bool:
+        if self.one_trade_per_window and self.window_traded:
+            return False
+        if self.max_trades_per_day is None:
+            return True
         return self.trades_today < self.max_trades_per_day
 
     # ---- lifecycle events ----------------------------------------------
     def on_entry_submitted(self) -> None:
-        """Count the trade the moment the order is sent (not when filled)."""
+        """Count the trade and mark the active window as consumed the moment the order is sent."""
         self.trades_today += 1
+        self.window_traded = True
         self.state = EntryState.ENTRY_PENDING
 
     def on_entry_filled(self) -> None:
         self.state = EntryState.POSITION_OPEN
 
     def on_entry_rejected(self) -> None:
-        """Broker definitively refused the order (nothing exists at the broker): give the trade back."""
+        """Broker definitively refused the order (nothing exists at the broker): refund the window trade."""
         if self.state != EntryState.ENTRY_PENDING:
             return
         self.trades_today = max(0, self.trades_today - 1)
+        self.window_traded = False
         self.state = EntryState.IDLE
 
     def on_entry_unfilled(self) -> None:
-        """Entry cancelled/rejected without a fill. The trade still counts."""
+        """Entry cancelled/expired without a fill at window end. The window remains consumed."""
+        self.window_traded = True
         self.state = EntryState.IDLE
 
     def on_position_closed(self, now: datetime) -> None:
         self.state = EntryState.IDLE
         self.last_exit_at = now
+
+    def on_window_replaced(self) -> None:
+        """Allow up to 1 trade in a newly configured non-overlapping replacement window (only when flat)."""
+        if self.state == EntryState.IDLE:
+            self.window_traded = False
 
     # ---- restart recovery ------------------------------------------------
     def seed(
@@ -99,13 +116,20 @@ class EntryGuard:
         position_open: bool = False,
         entry_pending: bool = False,
         last_exit_at: Optional[datetime] = None,
+        window_traded: Optional[bool] = None,
     ) -> None:
         """
-        Rebuild state after a restart from the DB (count of ENTRY orders for today)
+        Rebuild state after a restart from the DB (ENTRY orders for today / current window)
         and the broker (open position / open entry order).
         """
         self.trades_today = max(0, int(trades_today))
         self.last_exit_at = last_exit_at
+        if window_traded is not None:
+            self.window_traded = bool(window_traded)
+        elif self.max_trades_per_day is not None and self.trades_today >= self.max_trades_per_day:
+            self.window_traded = True
+        else:
+            self.window_traded = False
         if position_open:
             self.state = EntryState.POSITION_OPEN
         elif entry_pending:
@@ -116,4 +140,5 @@ class EntryGuard:
     def reset_for_new_day(self) -> None:
         self.state = EntryState.IDLE
         self.trades_today = 0
+        self.window_traded = False
         self.last_exit_at = None

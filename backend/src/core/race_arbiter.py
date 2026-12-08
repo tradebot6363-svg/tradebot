@@ -55,9 +55,21 @@ class RaceArbiter:
         return h * 3600 + m * 60 + s
 
     @classmethod
-    def validate_window(cls, start_time: str, end_time: str) -> None:
-        if cls._to_seconds(start_time) >= cls._to_seconds(end_time):
+    def validate_window(
+        cls,
+        start_time: str,
+        end_time: str,
+        min_start: Optional[str] = None,
+        max_end: Optional[str] = None,
+    ) -> None:
+        start_sec = cls._to_seconds(start_time)
+        end_sec = cls._to_seconds(end_time)
+        if start_sec >= end_sec:
             raise ValueError("Trigger window start must be before its end")
+        if min_start is not None and start_sec < cls._to_seconds(min_start):
+            raise ValueError(f"Trigger window start must be at or after {min_start}")
+        if max_end is not None and end_sec > cls._to_seconds(max_end):
+            raise ValueError(f"Trigger window end must be at or before {max_end}")
 
     def is_within_window(self, time_str: str) -> bool:
         """
@@ -108,9 +120,8 @@ class RaceArbiter:
 
     def reopen(self) -> None:
         """
-        Re-arm the single execution token after a completed trade (only used when
-        max_trades_per_day > 1). The time window is still enforced by the caller
-        through is_within_window(); the EntryGuard decides whether another trade is allowed.
+        Re-arm the single execution token when a trigger window is replaced or an entry
+        is rejected by the broker. Active callers never reopen an already-traded window.
         """
         with self._lock:
             self._winner = None

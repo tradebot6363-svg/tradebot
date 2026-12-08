@@ -190,3 +190,51 @@ async def test_settings_api_applies_changed_window_to_running_engine(monkeypatch
         current_settings.update(original_settings)
         from src.api.routes import strikes
         strikes.sync_defaults_from_settings()
+
+
+async def test_settings_api_rejects_window_outside_market_hours_or_option_a():
+    import pytest
+    from fastapi import HTTPException
+    from src.api.routes.settings import update_settings, SettingsUpdateRequest
+    from src.engine import registry
+    from src.engine.trading_engine import TriggerWindowValidationError
+
+    bad_early = SettingsUpdateRequest(
+        reference_ce_avg=Decimal("100"),
+        reference_pe_avg=Decimal("95"),
+        trigger_window_start="09:10",
+        trigger_window_end="09:20",
+    )
+    with pytest.raises(HTTPException) as exc1:
+        await update_settings(bad_early, persist_db=False)
+    assert exc1.value.status_code == 422
+
+    bad_late = SettingsUpdateRequest(
+        reference_ce_avg=Decimal("100"),
+        reference_pe_avg=Decimal("95"),
+        trigger_window_start="15:00",
+        trigger_window_end="15:20",
+    )
+    with pytest.raises(HTTPException) as exc2:
+        await update_settings(bad_late, persist_db=False)
+    assert exc2.value.status_code == 422
+
+    class ValidatingEngine:
+        async def update_trigger_window(self, start, end, on_commit=None):
+            raise TriggerWindowValidationError("Replacement window must start after current time")
+
+    orig_engine = getattr(registry, "engine", None)
+    registry.engine = ValidatingEngine()
+    try:
+        req = SettingsUpdateRequest(
+            reference_ce_avg=Decimal("100"),
+            reference_pe_avg=Decimal("95"),
+            trigger_window_start="10:00",
+            trigger_window_end="10:30",
+        )
+        with pytest.raises(HTTPException) as exc3:
+            await update_settings(req, persist_db=False)
+        assert exc3.value.status_code == 422
+        assert "after current time" in exc3.value.detail
+    finally:
+        registry.engine = orig_engine

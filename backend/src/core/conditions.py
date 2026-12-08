@@ -57,6 +57,10 @@ class ConditionEngine:
     def set_open_price(self, open_price: Decimal) -> None:
         self.open_price = open_price
 
+    def reset_confirmations(self) -> None:
+        self._consecutive_count = 0
+        self._last_tick_ltp = None
+
     def reversed_conditions_met(self, ltp: Decimal) -> bool:
         """
         'Open Below & Average Below' leg of the spec's decision matrix: the option opened below
