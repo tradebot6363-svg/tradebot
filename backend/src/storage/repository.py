@@ -385,7 +385,12 @@ class PositionRepository:
 
     @staticmethod
     async def list_closed(session: AsyncSession) -> List[Position]:
-        stmt = select(Position).where(Position.status != "OPEN").order_by(Position.entry_time)
+        stmt = select(Position).where(Position.status == "CLOSED").order_by(Position.entry_time)
+        return list((await session.execute(stmt)).scalars().all())
+
+    @staticmethod
+    async def list_interrupted(session: AsyncSession) -> List[Position]:
+        stmt = select(Position).where(Position.status == "INTERRUPTED").order_by(Position.entry_time)
         return list((await session.execute(stmt)).scalars().all())
 
     @staticmethod

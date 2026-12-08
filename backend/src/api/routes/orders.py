@@ -53,5 +53,7 @@ def position_row(p) -> Dict[str, Any]:
 async def get_all_positions():
     async with AsyncSessionLocal() as s:
         closed = await PositionRepository.list_closed(s)
+        interrupted = await PositionRepository.list_interrupted(s)
     active = [state_cache["position"]] if state_cache.get("position") else []
-    return {"active": active, "closed": [position_row(p) for p in reversed(closed)]}
+    return {"active": active, "closed": [position_row(p) for p in reversed(closed)],
+            "interrupted": [position_row(p) for p in reversed(interrupted)]}

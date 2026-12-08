@@ -6,6 +6,7 @@ import type { OrderItem, ClosedPosition, ActivePosition } from '../types';
 export const OrdersView: React.FC = () => {
   const [orders, setOrders] = useState<OrderItem[]>([]);
   const [closed, setClosed] = useState<ClosedPosition[]>([]);
+  const [interrupted, setInterrupted] = useState<ClosedPosition[]>([]);
   const [active, setActive] = useState<ActivePosition[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -22,6 +23,7 @@ export const OrdersView: React.FC = () => {
         if (activeEffect) {
           setOrders(orderData);
           setClosed(posData.closed || []);
+          setInterrupted(posData.interrupted || []);
           setActive(posData.active || []);
           setLoadError(null);
         }
@@ -103,6 +105,20 @@ export const OrdersView: React.FC = () => {
           </table>
         </div>
       </div>
+
+      {interrupted.length > 0 && (
+        <div className="bg-[#0c111c] border border-amber-800/60 rounded-2xl p-5 shadow-xl">
+          <h2 className="text-sm font-bold uppercase tracking-wider text-amber-300 mb-2">Interrupted Paper Simulations</h2>
+          <p className="text-xs text-slate-400 mb-4">Exit and final P&amp;L are unknown. These simulations are excluded from performance reports.</p>
+          <div className="space-y-2">
+            {interrupted.map(p => (
+              <div key={p.id} className="rounded-lg border border-slate-700 p-3 text-xs text-slate-300">
+                {p.date} · {p.symbol} · Qty {p.quantity} · Entry ₹{p.entry_price.toFixed(2)} · {p.exit_reason || 'Interrupted'}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Closed Positions */}
       <div className="bg-[#0c111c] border border-slate-800 rounded-2xl p-5 shadow-xl">
