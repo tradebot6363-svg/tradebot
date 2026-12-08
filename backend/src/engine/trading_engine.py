@@ -169,6 +169,7 @@ class TradingEngine:
         self.arbiter = RaceArbiter(settings.schedule.trigger_window_start, settings.schedule.trigger_window_end)
         self.guard = EntryGuard(max_trades_per_day=None)
         self.om = OrderExecutionManager(broker, settings.order_execution.max_retries, settings.order_execution.retry_delay_ms, settings.TRADE_MODE, settings.BROKER_TYPE)
+        self.om.on_ambiguous_submission = self._on_ambiguous_submission
         self.reconciler = StartupReconciler(broker)
         self.selector: Optional[MultiStrikeSelector] = None
         self.ctx: Optional[DayContext] = None
@@ -196,6 +197,14 @@ class TradingEngine:
         self._lease_owner_id: Optional[str] = None
         self._fencing_token: Optional[int] = None
         self._last_trade_cutoff_sec: Optional[int] = None
+
+    def _on_ambiguous_submission(self) -> None:
+        self._manual_entry_lock = True
+        self._reconciliation_status = "ORDER_SUBMISSION_UNKNOWN"
+        if self.ctx:
+            self.ctx.untracked_position = True
+        self._message = "Order submission outcome unknown; reconcile broker orders and positions"
+        self.log("CRITICAL", "RECON", "ORDER_SUBMISSION_UNKNOWN", self._message)
 
     async def update_trigger_window(
         self,
@@ -1001,6 +1010,10 @@ class TradingEngine:
                 eo.limit_buffer_points, params.get("exchange", "NFO"), max_entries=None, tick=inst.tick_size,
                 window_start=self.arbiter.window_start, window_end=self.arbiter.window_end)
         if placed is None:
+            if self._manual_entry_lock:
+                self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="Entry submission outcome unknown")
+                await self._notify(f"TradeBot: entry outcome UNKNOWN for {signal.symbol}; reconciliation required")
+                return
             self.selector.on_entry_rejected(signal.symbol)
             self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="Entry order rejected")
             self.log("CRITICAL", "EXECUTION", "ENTRY_REJECTED", f"{signal.symbol}: broker rejected the entry; trade returned.")

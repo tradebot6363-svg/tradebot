@@ -38,6 +38,11 @@ class OrderExecutionManager:
         self.trading_mode = trading_mode.upper()
         self.broker_name = broker_name.upper()
         self.lease_validator = None
+        self.on_ambiguous_submission = None
+
+    def _lock_on_ambiguity(self) -> None:
+        if self.on_ambiguous_submission is not None:
+            self.on_ambiguous_submission()
 
     def configure_lease(self, lease_validator) -> None:
         self.lease_validator = lease_validator
@@ -71,8 +76,14 @@ class OrderExecutionManager:
             try:
                 res = await self.broker.place_order(req)
             except Exception as exc:
+                self._lock_on_ambiguity()
                 await OrderRepository.update_order_status(session, db_order.id, "UNKNOWN", error_msg=str(exc))
                 logger.critical("Ambiguous %s placement for key=%s; automatic retry suppressed: %s", purpose, key, exc)
+                return None
+            if res.status == BrokerOrderStatus.UNKNOWN or (res.status != BrokerOrderStatus.REJECTED and not res.order_id):
+                self._lock_on_ambiguity()
+                await OrderRepository.update_order_status(session, db_order.id, "UNKNOWN", error_msg=res.message or "Missing broker order ID")
+                logger.critical("Ambiguous %s placement for key=%s; automatic retry suppressed", purpose, key)
                 return None
             if res.status != BrokerOrderStatus.REJECTED:
                 break

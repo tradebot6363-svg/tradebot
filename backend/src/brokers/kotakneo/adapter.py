@@ -637,14 +637,17 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                     status=BrokerOrderStatus.OPEN,
                     message="Order placed on Kotak Neo",
                 )
-            return BrokerOrderResponse(
-                order_id="",
-                status=BrokerOrderStatus.REJECTED,
-                message=str(res.get("emsg") or res.get("message") or "Order rejected by Kotak Neo"),
-            )
+            if res.get("stat") == "Not_Ok" and not res.get("nOrdNo"):
+                return BrokerOrderResponse(
+                    order_id="", status=BrokerOrderStatus.REJECTED,
+                    message=str(res.get("emsg") or res.get("message") or "Order rejected by Kotak Neo"),
+                )
+            return BrokerOrderResponse(order_id="", status=BrokerOrderStatus.UNKNOWN,
+                                       message="Unrecognized or incomplete order placement response")
         except Exception as exc:
-            logger.error("Kotak Neo place_order error: %s", exc)
-            return BrokerOrderResponse(order_id="", status=BrokerOrderStatus.REJECTED, message=str(exc))
+            logger.error("Kotak Neo place_order outcome unknown: %s", type(exc).__name__)
+            return BrokerOrderResponse(order_id="", status=BrokerOrderStatus.UNKNOWN,
+                                       message=f"Order placement outcome unknown ({type(exc).__name__})")
 
     async def _resolve_order_meta(self, order_id: str) -> Optional[Dict[str, str]]:
         meta = self._order_meta.get(order_id)

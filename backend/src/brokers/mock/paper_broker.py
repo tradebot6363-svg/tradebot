@@ -70,6 +70,7 @@ class PaperBrokerAdapter(IBrokerAdapter):
         self._account_key = account_key
         self._loaded = session_factory is None
         self._lock = asyncio.Lock()
+        self._persistence_uncertain = False
 
     def _snapshot(self) -> str:
         return json.dumps({"version": 1, "cash": str(self._cash), "orders": {
@@ -100,6 +101,8 @@ class PaperBrokerAdapter(IBrokerAdapter):
         self._cash, self._orders, self._positions = Decimal(data["cash"]), orders, positions
 
     async def _load(self) -> None:
+        if self._persistence_uncertain:
+            raise RuntimeError("Paper broker persistence is uncertain; restart and reconcile before trading")
         if not self._loaded:
             from src.storage.models import PaperBrokerState
             async with self._session_factory() as session:
@@ -112,13 +115,19 @@ class PaperBrokerAdapter(IBrokerAdapter):
         if self._session_factory is None:
             return
         from src.storage.models import PaperBrokerState
-        async with self._session_factory() as session:
-            row = await session.get(PaperBrokerState, self._account_key)
-            if row is None:
-                session.add(PaperBrokerState(account_key=self._account_key, snapshot=self._snapshot()))
-            else:
-                row.snapshot = self._snapshot()
-            await session.commit()
+        try:
+            async with self._session_factory() as session:
+                row = await session.get(PaperBrokerState, self._account_key)
+                if row is None:
+                    session.add(PaperBrokerState(account_key=self._account_key, snapshot=self._snapshot()))
+                else:
+                    row.snapshot = self._snapshot()
+                await session.commit()
+        except BaseException:
+            # A failed or interrupted commit can have succeeded at the database.
+            # Do not trust either copy until a new process reloads and reconciles.
+            self._persistence_uncertain = True
+            raise
 
     # ---- market data is delegated to a real broker; nothing is invented ------------------
     async def authenticate(self) -> bool:
