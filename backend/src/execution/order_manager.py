@@ -96,7 +96,13 @@ class OrderExecutionManager:
         status = ("FILLED" if res.status == BrokerOrderStatus.COMPLETE else
                   "PARTIALLY_FILLED" if res.status == BrokerOrderStatus.PARTIALLY_FILLED else
                   "TRIGGER_PENDING" if res.status == BrokerOrderStatus.TRIGGER_PENDING or req.order_type in (BrokerOrderType.SL_LIMIT, BrokerOrderType.SL_MARKET) else "SUBMITTED")
-        await OrderRepository.update_order_status(session, db_order.id, status, broker_order_id=res.order_id)
+        try:
+            await OrderRepository.update_order_status(session, db_order.id, status, broker_order_id=res.order_id)
+        except Exception:
+            # The order may exist at the broker even when its acknowledgement could not be saved.
+            self._lock_on_ambiguity()
+            logger.exception("Could not persist broker acknowledgement for %s; reconciliation required", purpose)
+            raise
         return PlacedOrder(res.order_id, db_order.id, res.status)
 
     # ------------------------------------------------------------------ entry
@@ -187,7 +193,12 @@ class OrderExecutionManager:
     # ------------------------------------------------------------------ status / cancel
     async def sync_order(self, session: AsyncSession, placed: PlacedOrder, now: datetime) -> OrderStatusInfo:
         """Poll the broker, mirror status into the DB, record the fill once."""
-        info = await self.broker.get_order_status(placed.broker_order_id)
+        try:
+            info = await self.broker.get_order_status(placed.broker_order_id)
+        except Exception as exc:
+            self._lock_on_ambiguity()
+            logger.error("Order status unavailable for %s: %s", placed.broker_order_id, type(exc).__name__)
+            info = OrderStatusInfo(placed.broker_order_id, BrokerOrderStatus.UNKNOWN, message="Broker order status unavailable")
         mapped = {BrokerOrderStatus.COMPLETE: "FILLED", BrokerOrderStatus.CANCELLED: "CANCELLED",
                   BrokerOrderStatus.REJECTED: "REJECTED", BrokerOrderStatus.TRIGGER_PENDING: "TRIGGER_PENDING",
                   BrokerOrderStatus.PARTIALLY_FILLED: "PARTIALLY_FILLED", BrokerOrderStatus.UNKNOWN: "UNKNOWN"
@@ -206,7 +217,11 @@ class OrderExecutionManager:
             return False
         if not await self._validate_lease():
             return False
-        ok = await self.broker.cancel_order(placed.broker_order_id)
-        if ok:
-            await OrderRepository.update_order_status(session, placed.db_id, "CANCELLED")
-        return ok
+        try:
+            # A cancellation acknowledgement is not a terminal broker status.
+            # sync_order records CANCELLED only after a status query confirms it.
+            return await self.broker.cancel_order(placed.broker_order_id)
+        except Exception as exc:
+            self._lock_on_ambiguity()
+            logger.error("Cancellation outcome unknown for %s: %s", placed.broker_order_id, type(exc).__name__)
+            return False

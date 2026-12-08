@@ -112,17 +112,19 @@ class KiteBrokerAdapter(IBrokerAdapter):
                 trigger_price=float(request.trigger_price) if request.trigger_price else None,
                 tag=request.tag or "tradebot"
             )
+            if not isinstance(order_id, (str, int)) or isinstance(order_id, bool) or not str(order_id).strip():
+                return BrokerOrderResponse("", BrokerOrderStatus.UNKNOWN, "Kite returned an unrecognized or empty order ID")
             return BrokerOrderResponse(
-                order_id=str(order_id),
+                order_id=str(order_id).strip(),
                 status=BrokerOrderStatus.OPEN,
                 message="Submitted to Kite"
             )
         except Exception as e:
-            logger.error(f"Kite order placement failed: {e}")
+            logger.error("Kite order placement outcome unknown: %s", type(e).__name__)
             return BrokerOrderResponse(
                 order_id="",
-                status=BrokerOrderStatus.REJECTED,
-                message=str(e)
+                status=BrokerOrderStatus.UNKNOWN,
+                message=f"Order placement outcome unknown ({type(e).__name__})"
             )
 
     async def modify_order(
@@ -249,7 +251,8 @@ class KiteBrokerAdapter(IBrokerAdapter):
             "TRIGGER PENDING": BrokerOrderStatus.TRIGGER_PENDING,
             "PARTIAL": BrokerOrderStatus.PARTIALLY_FILLED,
             "PARTIALLY FILLED": BrokerOrderStatus.PARTIALLY_FILLED,
-        }.get(raw, BrokerOrderStatus.OPEN)
+            "OPEN": BrokerOrderStatus.OPEN,
+        }.get(raw, BrokerOrderStatus.UNKNOWN)
         avg = last.get("average_price")
         return OrderStatusInfo(
             order_id=order_id, status=status, filled_qty=int(last.get("filled_quantity") or 0),

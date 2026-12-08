@@ -62,7 +62,7 @@ export const OrdersView: React.FC = () => {
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-900/80 text-slate-400 uppercase text-[10px] font-bold tracking-wider border-b border-slate-800">
               <tr>
-                <th className="p-3">Time</th>
+                <th className="p-3">Time (IST)</th>
                 <th className="p-3">Order ID</th>
                 <th className="p-3">Purpose</th>
                 <th className="p-3">Symbol</th>

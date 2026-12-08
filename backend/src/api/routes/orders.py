@@ -2,7 +2,7 @@
 src/api/routes/orders.py
 Orders ledger and position history, read from the database (real broker order ids, real fills).
 """
-from datetime import date as _date
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends
@@ -11,12 +11,23 @@ from src.api.auth import verify_token_durable as verify_token
 from src.api.routes.monitor import state_cache
 from src.storage.repository import OrderRepository, PositionRepository
 from src.storage.session import AsyncSessionLocal
+from src.core.clock import IST
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"], dependencies=[Depends(verify_token)])
 
 
 def _f(x) -> Optional[float]:
     return float(x) if x is not None else None
+
+
+def _order_time_ist(value: Optional[datetime]) -> str:
+    if value is None:
+        return ""
+    # Order submission timestamps come from the database clock. SQLite stores
+    # CURRENT_TIMESTAMP without an offset and defines it as UTC.
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(IST).strftime("%H:%M:%S")
 
 
 @router.get("/list")
@@ -28,7 +39,7 @@ async def get_orders(trading_date: Optional[str] = None):
         ts = o.submitted_at
         out.append({
             "order_id": o.broker_order_id or f"(not acknowledged) {o.idempotency_key}",
-            "date": o.trading_date, "time": ts.strftime("%H:%M:%S") if ts else "",
+            "date": o.trading_date, "time": _order_time_ist(ts),
             "symbol": o.instrument_symbol, "side": o.side, "type": o.order_type, "qty": o.quantity,
             "price": _f(o.limit_price), "trigger_price": _f(o.trigger_price),
             "status": o.status, "purpose": o.order_purpose,

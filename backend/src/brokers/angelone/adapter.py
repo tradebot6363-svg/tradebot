@@ -313,8 +313,8 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
 
         try:
             response = await asyncio.to_thread(self._smart_api.placeOrder, order_params)
-            if response:
-                order_id = str(response)
+            if isinstance(response, (str, int)) and not isinstance(response, bool) and str(response).strip():
+                order_id = str(response).strip()
                 self._order_params[order_id] = dict(order_params)
                 logger.info(
                     f"Angel One order placed: {order_id} | "
@@ -329,15 +329,15 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
             else:
                 return BrokerOrderResponse(
                     order_id="",
-                    status=BrokerOrderStatus.REJECTED,
-                    message="Angel One returned empty order ID",
+                    status=BrokerOrderStatus.UNKNOWN,
+                    message="Angel One returned an unrecognized or empty order ID",
                 )
         except Exception as e:
-            logger.error(f"Angel One order placement failed: {e}", exc_info=True)
+            logger.error("Angel One order placement outcome unknown: %s", type(e).__name__)
             return BrokerOrderResponse(
                 order_id="",
-                status=BrokerOrderStatus.REJECTED,
-                message=str(e),
+                status=BrokerOrderStatus.UNKNOWN,
+                message=f"Order placement outcome unknown ({type(e).__name__})",
             )
 
     # ------------------------------------------------------------------
