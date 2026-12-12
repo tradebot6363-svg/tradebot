@@ -21,7 +21,7 @@ const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string }> = ({ titl
       <table className="w-full text-xs mono">
         <thead>
           <tr className="text-slate-500 text-left">
-            <th className="py-1 pr-2">Strike</th><th className="pr-2">Open</th><th className="pr-2">LTP</th>
+            <th>Spot level</th><th>Eligible</th><th className="py-1 pr-2">Strike</th><th className="pr-2">Open</th><th className="pr-2">LTP</th>
             <th className="pr-2">Avg</th><th className="pr-2">Open vs Avg</th><th className="pr-2">LTP vs Avg</th>
             <th className="pr-2">Ticks</th><th className="pr-2">Opposite ticks</th><th>Status</th>
           </tr>
@@ -29,6 +29,7 @@ const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string }> = ({ titl
         <tbody>
           {rows.map((r, i) => (
             <tr key={i} className={`border-t border-slate-800/60 ${r.enabled ? 'text-slate-200' : 'text-slate-600'}`}>
+              <td>{r.trigger_level ?? '--'}</td><td><Flag ok={r.level_eligible} /></td>
               <td className="py-1.5 pr-2 font-bold">{r.strike ?? '--'}{r.offset_points >= 0 ? ' (+' : ' ('}{r.offset_points})</td>
               <td className="pr-2">{r.open?.toFixed(2) ?? '--'}</td>
               <td className="pr-2">{r.ltp?.toFixed(2) ?? '--'}</td>
@@ -50,14 +51,14 @@ export const ConditionMatrix: React.FC<Props> = ({ pool, message }) => {
   if (!pool) {
     return (
       <div className="bg-[#0c111c] border border-slate-800 rounded-2xl p-6 text-sm text-slate-400">
-        Strike pool is built when the market open is captured at 09:15.{message ? ` Status: ${message}` : ''}
+        Strike pool is built when the window reference is available.{message ? ` Status: ${message}` : ''}
       </div>
     );
   }
   return (
     <div className="space-y-3">
       <div className="text-xs text-slate-400 mono">
-        Open {pool.spot_open ?? '--'} | Spot {pool.spot_ltp ?? '--'} | Direction {pool.direction} | Trades {pool.trades_today}{pool.window_start && pool.window_end ? ` | Window ${pool.window_start}–${pool.window_end}` : ''} | Guard {pool.guard_state}
+        Window reference {pool.window_reference ?? '--'} | Spot {pool.spot_ltp ?? '--'} | Direction {pool.direction} | Trades {pool.trades_today}{pool.window_start && pool.window_end ? ` | Window ${pool.window_start}–${pool.window_end}` : ''} | Guard {pool.guard_state} | Aborted sides {pool.aborted_sides?.join(", ") || "none"}
       </div>
       <div className="text-xs text-slate-400">
         Matrix: the direction-aligned option must be Open &gt; Avg and LTP &gt; Avg; an opposite-side option must be Open &lt; Avg and LTP &lt; Avg.

@@ -23,6 +23,7 @@ import httpx
 
 from src.brokers.base import IBrokerAdapter
 from src.brokers.models import (
+    quote_timestamp,
     BrokerOrderRequest,
     BrokerOrderResponse,
     BrokerOrderSide,
@@ -513,6 +514,7 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
                 out[inst.tradingsymbol] = Quote(
                     symbol=inst.tradingsymbol, ltp=tick.ltp, open=tick.open_price,
                     bid=tick.bid, ask=tick.ask, depth_qty=depth_qty,
+                    observed_at=quote_timestamp(getattr(tick, "exchange_timestamp_ms", None)),
                 )
             return out
         except Exception as e:

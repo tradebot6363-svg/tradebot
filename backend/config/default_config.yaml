@@ -39,7 +39,7 @@ order_execution:
   unfilled_0920_action: "CANCEL"
 
 risk:
-  max_trades_per_day: 1
+  max_trades_per_day: null  # Optional additional daily cap; one entry per window.
   max_lots_cap: 10
   max_order_value_inr: 200000.0
   max_daily_loss_inr: 5000.0

@@ -64,7 +64,7 @@ class ScriptedData(IBrokerAdapter):
         out = {}
         for i in instruments:
             if i.instrument_type == "INDEX":
-                out[i.tradingsymbol] = Quote(i.tradingsymbol, self.spot, open=SPOT_OPEN)
+                out[i.tradingsymbol] = Quote(i.tradingsymbol, self.spot, open=SPOT_OPEN, observed_at=self.now())
             elif i.tradingsymbol in self.opt:
                 out[i.tradingsymbol] = Quote(i.tradingsymbol, self.opt[i.tradingsymbol],
                                              open=self.open.get(i.tradingsymbol),
@@ -79,6 +79,7 @@ class Harness:
         self.data = ScriptedData(today)
         self.broker = PaperBrokerAdapter(global_settings.paper_engine, data_source=self.data)
         self.clock = SimulatedClock(datetime.combine(today, datetime.min.time()).replace(hour=8, minute=55))
+        self.data.now = self.clock.now
         self.state: dict = {}
         self.logs: List[tuple] = []
         self.sent: List[str] = []
@@ -132,13 +133,15 @@ async def run_to_entry(h: Harness):
     await h.at(9, 0)
     await h.at(9, 15, 0)       # capture open + 1st tick
     await h.at(9, 15, 1)
+    h.data.opt["NIFTY25050CE"] = D("124.5")
     await h.at(9, 15, 2)
+    h.data.opt["NIFTY25050CE"] = D("125")
     await h.at(9, 15, 3)       # both legs confirmed for 2 ticks -> entry
 
 
 async def test_full_day_target_exit_and_pnl():
     h = Harness(trading_day())
-    h.data.spot = D("25020")                                   # above the 25,000 open -> bullish
+    h.data.spot = D("25050")                                   # above the 25,000 open -> bullish
     await run_to_entry(h)
 
     pos = h.engine.ctx.position
@@ -172,7 +175,7 @@ async def test_full_day_target_exit_and_pnl():
 
 async def test_stop_loss_exit_cancels_exchange_sl_no_double_sell():
     h = Harness(trading_day())
-    h.data.spot = D("25020")
+    h.data.spot = D("25050")
     await run_to_entry(h)
     h.data.opt["NIFTY25050CE"] = D("100")                       # gaps through the SL
     await h.at(9, 15, 4)
@@ -185,7 +188,7 @@ async def test_stop_loss_exit_cancels_exchange_sl_no_double_sell():
 
 async def test_bearish_market_never_buys_a_call():
     h = Harness(trading_day())
-    h.data.spot = D("24980")                                    # below the open
+    h.data.spot = D("24950")                                    # below the open
     await run_to_entry(h)                                       # CE premium qualifies, but direction is bearish
     assert h.engine.ctx.position is None and h.engine.guard.trades_today == 0
     assert h.state["bias"] == "BEARISH"
@@ -194,19 +197,21 @@ async def test_bearish_market_never_buys_a_call():
 async def test_bearish_buys_the_put():
     h = Harness(trading_day())
     h.set_chain(pe=118)
-    h.data.spot = D("24980")
+    h.data.spot = D("24950")
     h.data.open["NIFTY24950PE"] = D("110")                    # bearish PE trigger: open above average
     h.data.opt["NIFTY25050CE"] = D("70")
     h.data.open["NIFTY25050CE"] = D("90")                     # fresh opposite-side confirmation
     await h.engine.initialize()
     for t in [(8, 59), (9, 0), (9, 15, 0), (9, 15, 1), (9, 15, 2), (9, 15, 3)]:
+        if t == (9, 15, 2):
+            h.data.opt["NIFTY24950PE"] = D("119")
         await h.at(*t)
     assert h.engine.ctx.position is not None and h.engine.ctx.position.symbol == "NIFTY24950PE"
 
 
 async def test_kill_switch_squares_off_and_blocks():
     h = Harness(trading_day())
-    h.data.spot = D("25020")
+    h.data.spot = D("25050")
     await run_to_entry(h)
     res = await h.engine.kill_switch("test")
     assert res["position_open"] is False and h.engine.fsm.current_state == BotState.EMERGENCY_STOP
@@ -218,7 +223,7 @@ async def test_kill_switch_squares_off_and_blocks():
 
 async def test_live_window_extension_reopens_flat_no_trade_session():
     h = Harness(trading_day())
-    h.data.spot = D("25020")
+    h.data.spot = D("25050")
     h.set_chain()
     await h.engine.initialize()
     for t in [(8, 59), (9, 0), (9, 15, 0), (9, 15, 1), (9, 15, 2),
@@ -237,6 +242,7 @@ async def test_live_window_extension_reopens_flat_no_trade_session():
 
     h.set_chain(ce=125)
     for second in range(2, 7):
+        h.data.opt["NIFTY25050CE"] += 1
         await h.at(9, 20, second)
         if h.engine.ctx.position:
             break
@@ -260,7 +266,7 @@ async def test_live_window_can_recover_session_missed_before_open_capture():
 
 async def test_live_window_change_is_rejected_with_open_position():
     h = Harness(trading_day())
-    h.data.spot = D("25020")
+    h.data.spot = D("25050")
     await run_to_entry(h)
     old_window = h.engine.arbiter.window_end
     settings_committed = False
@@ -296,7 +302,7 @@ async def test_live_window_update_cannot_reopen_after_kill_switch_reset():
 
 async def test_auto_square_off_at_1515():
     h = Harness(trading_day())
-    h.data.spot = D("25020")
+    h.data.spot = D("25050")
     await run_to_entry(h)
     h.data.opt["NIFTY25050CE"] = D("130")
     await h.at(15, 15, 0)
@@ -307,12 +313,12 @@ async def test_auto_square_off_at_1515():
 
 async def test_restart_cannot_create_second_entry():
     h = Harness(trading_day())
-    h.data.spot = D("25020")
+    h.data.spot = D("25050")
     await run_to_entry(h)
     h.data.opt["NIFTY25050CE"] = D("166")
     await h.at(9, 15, 4)                                        # trade done
     h2 = Harness(h.today)                                       # "process restarted" on the same DB
-    h2.data.spot = D("25020")
+    h2.data.spot = D("25050")
     h2.set_chain(ce=125)
     await h2.engine.initialize()
     for t in [(9, 16, 0), (9, 16, 1), (9, 16, 2), (9, 16, 3)]:
@@ -340,7 +346,7 @@ async def test_restart_after_window_restores_saved_open_for_display():
 
 async def test_rejected_entry_returns_the_trade():
     h = Harness(trading_day())
-    h.data.spot = D("25020")
+    h.data.spot = D("25050")
     h.set_chain(ce=125)
     h.data.opt["NIFTY25050CE"] = D("125")
     orig = h.broker.place_order
@@ -373,7 +379,7 @@ async def test_late_start_after_window_does_nothing():
 
 async def test_restart_allows_newly_replaced_window_and_blocks_old_traded_window():
     h = Harness(trading_day())
-    h.data.spot = D("25020")
+    h.data.spot = D("25050")
     h.set_chain(ce=125)
     await h.engine.initialize()
     await h.at(8, 59)
@@ -395,13 +401,14 @@ async def test_restart_allows_newly_replaced_window_and_blocks_old_traded_window
         "exchange": "NFO", "underlying": "NIFTY", "strike_step": 50,
         "trigger_window_start": "09:22", "trigger_window_end": "09:30",
     }
-    h2.data.spot = D("25020")
+    h2.data.spot = D("25010")
     h2.set_chain(ce=127)
     await h2.engine.initialize()
     await h2.at(9, 21, 0)
     assert not any(e[2] == "STEP_FAILED" for e in h2.logs), h2.logs
     assert h2.engine._last_trade_cutoff_sec is not None
     await h2.at(9, 22, 0)
+    h2.data.spot = D("25060")
     await h2.at(9, 22, 1)
     h2.data.opt["NIFTY25050CE"] = D("128")
     await h2.at(9, 22, 2)
@@ -414,7 +421,7 @@ async def test_restart_allows_newly_replaced_window_and_blocks_old_traded_window
 
 async def test_saving_past_window_at_eod_keeps_today_sealed():
     h = Harness(trading_day())
-    h.data.spot = D("25020")
+    h.data.spot = D("25050")
     h.set_chain(ce=125)
     await h.engine.initialize()
     await h.at(8, 59)

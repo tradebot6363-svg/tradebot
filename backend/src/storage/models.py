@@ -16,6 +16,17 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 class Base(DeclarativeBase):
     pass
 
+class TradingWindowState(Base):
+    __tablename__ = "trading_window_state"
+    trading_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(16), primary_key=True)
+    underlying: Mapped[str] = mapped_column(String(64), primary_key=True)
+    window_start: Mapped[str] = mapped_column(String(8), primary_key=True)
+    reference: Mapped[Decimal] = mapped_column(Numeric(20, 8))
+    ce_aborted: Mapped[bool] = mapped_column(Boolean, default=False)
+    pe_aborted: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class PaperBrokerState(Base):
     __tablename__ = "paper_broker_state"
     account_key: Mapped[str] = mapped_column(String(128), primary_key=True)

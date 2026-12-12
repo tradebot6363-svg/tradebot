@@ -24,12 +24,12 @@ export const MetricCards: React.FC<MetricCardsProps> = ({ state }) => {
       {/* Spot Index Card */}
       <div className="bg-[#0c111c] border border-slate-800 p-4 rounded-xl flex items-center justify-between shadow-md">
         <div>
-          <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">NIFTY 50 Spot</div>
+          <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Underlying spot</div>
           <div className="text-2xl font-black text-amber-400 mono mt-1">
             {spotPrice === null ? '--' : spotPrice.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            Market Open: <span className="text-slate-300 font-semibold mono">{spotOpen === null ? '--' : spotOpen.toFixed(2)}</span>
+            Window reference {state?.window_reference ?? '--'} · Daily open  <span className="text-slate-300 font-semibold mono">{spotOpen === null ? '--' : spotOpen.toFixed(2)}</span>
           </div>
         </div>
         <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-center">
@@ -40,7 +40,7 @@ export const MetricCards: React.FC<MetricCardsProps> = ({ state }) => {
       {/* Market Bias Card */}
       <div className="bg-[#0c111c] border border-slate-800 p-4 rounded-xl flex items-center justify-between shadow-md">
         <div>
-          <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Market Bias (09:15)</div>
+          <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Window direction</div>
           <div className={`text-2xl font-black mono mt-1 flex items-center gap-1.5 ${
             bias === 'BULLISH' ? 'text-emerald-400' : bias === 'BEARISH' ? 'text-rose-400' : 'text-slate-300'
           }`}>

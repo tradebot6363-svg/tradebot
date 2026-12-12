@@ -10,6 +10,7 @@ from datetime import datetime
 from kiteconnect import KiteConnect
 from src.brokers.base import IBrokerAdapter
 from src.brokers.models import (
+    quote_timestamp,
     BrokerOrderRequest, BrokerOrderResponse,
     BrokerOrderStatus, BrokerOrderSide, BrokerOrderType,
     BrokerPosition, InstrumentInfo, Quote, OrderStatusInfo, BrokerOrderSnapshot,
@@ -207,6 +208,7 @@ class KiteBrokerAdapter(IBrokerAdapter):
                 symbol=symbol,
                 ltp=Decimal(str(row["last_price"])),
                 open=open_px if open_px > 0 else None,
+                observed_at=quote_timestamp(row.get("timestamp")),
                 bid=Decimal(str(bids[0]["price"])) if bids and bids[0].get("price") else None,
                 ask=Decimal(str(asks[0]["price"])) if asks and asks[0].get("price") else None,
                 depth_qty=min(int(bids[0].get("quantity", 0)), int(asks[0].get("quantity", 0))) if bids and asks else None,

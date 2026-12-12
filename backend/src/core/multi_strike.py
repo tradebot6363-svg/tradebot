@@ -158,7 +158,7 @@ class MultiStrikeSelector:
         self.underlying = underlying
         self.strike_step = strike_step
 
-        self.spot_open: Optional[Decimal] = None
+        self.window_reference: Optional[Decimal] = None
         self.spot_ltp: Optional[Decimal] = None
         self._by_symbol: Dict[str, StrikeSlot] = {}
         self._engines: Dict[str, ConditionEngine] = {}
@@ -171,6 +171,7 @@ class MultiStrikeSelector:
         self._condition_flags: Dict[str, Tuple[bool, bool]] = {}
         self._last_bias = BiasDirection.NEUTRAL
         self.winner_symbol: Optional[str] = None
+        self.aborted_sides: set[InstrumentSide] = set()
 
     # ---- session start -----------------------------------------------------
     @property
@@ -190,8 +191,9 @@ class MultiStrikeSelector:
         """
         if spot_open is None or spot_open <= 0:
             raise ValueError("spot_open must be > 0")
-        self.spot_open = Decimal(spot_open)
-        self.spot_ltp = self.spot_open
+        self.window_reference = Decimal(spot_open)
+        self.spot_ltp = self.window_reference
+        self.aborted_sides.clear()
         self._by_symbol.clear(); self._engines.clear(); self._states.clear()
         self._status.clear(); self._armed.clear(); self._opposite_confirms.clear()
         self._opposite_confirmation_counts.clear(); self._opposite_confirmation_at.clear()
@@ -204,7 +206,7 @@ class MultiStrikeSelector:
             if not slot.enabled:
                 continue
             slot.strike = StrikeResolver.calculate_atm_strike(
-                self.spot_open + Decimal(slot.offset_points), self.strike_step
+                self.window_reference + Decimal(slot.offset_points), self.strike_step
             )
             if instruments is not None:
                 inst = self._find_contract(instruments, nearest_expiry, slot.strike, slot.side)
@@ -256,21 +258,40 @@ class MultiStrikeSelector:
         return None
 
     # ---- live inputs ---------------------------------------------------------
+    @property
+    def spot_open(self) -> Optional[Decimal]:
+        """Legacy selector baseline. The engine reports the official open separately."""
+        return self.window_reference
+
     def direction(self, spot: Optional[Decimal] = None) -> BiasDirection:
         """Live market direction vs the captured session open."""
         spot = self.spot_ltp if spot is None else spot
-        if self.spot_open is None or spot is None:
+        if self.window_reference is None or spot is None:
             return BiasDirection.NEUTRAL
         band = self.config.direction_deadband_points
-        if spot > self.spot_open + band:
+        if spot > self.window_reference + band:
             return BiasDirection.BULLISH
-        if spot < self.spot_open - band:
+        if spot < self.window_reference - band:
             return BiasDirection.BEARISH
         return BiasDirection.NEUTRAL
+
+    def trigger_level(self, slot: StrikeSlot) -> Decimal:
+        return self.window_reference + slot.offset_points
+
+    def level_reached(self, slot: StrikeSlot) -> bool:
+        level = self.trigger_level(slot)
+        return self.spot_ltp >= level if slot.side == InstrumentSide.CE else self.spot_ltp <= level
 
     def on_spot_tick(self, spot: Decimal) -> BiasDirection:
         self.spot_ltp = Decimal(spot)
         bias = self.direction()
+        for side, slots in ((InstrumentSide.CE, self.config.ce_slots), (InstrumentSide.PE, self.config.pe_slots)):
+            levels = [self.trigger_level(slot) for slot in slots if slot.enabled]
+            if not self.guard.window_traded and levels and (spot > max(levels) if side == InstrumentSide.CE else spot < min(levels)):
+                self.aborted_sides.add(side)
+        for symbol, slot in self._by_symbol.items():
+            if bias != self._last_bias or not self.level_reached(slot):
+                self._engines[symbol].reset_confirmations()
         if bias != self._last_bias:
             self._opposite_confirms.clear()
             self._opposite_confirmation_counts.clear()
@@ -282,6 +303,12 @@ class MultiStrikeSelector:
         """Expose missing quotes and prevent stale slot state looking current in the UI."""
         for symbol in symbols:
             if symbol in self._status and self._status[symbol] not in ("LOCKED OUT", "QUALIFIED (TRIGGER WINNER)"):
+                self._engines[symbol].reset_confirmations()
+                self._states.pop(symbol, None)
+                self._condition_flags.pop(symbol, None)
+                self._opposite_confirmation_counts.pop(symbol, None)
+                self._opposite_confirms.pop(symbol, None)
+                self._opposite_confirmation_at.pop(symbol, None)
                 self._status[symbol] = "WAITING FOR FRESH QUOTE"
 
     def on_option_open(self, symbol: str, open_price: Decimal) -> None:
@@ -307,11 +334,19 @@ class MultiStrikeSelector:
 
         bias = self.direction()
         slot = self._by_symbol[symbol]
-        state = eng.evaluate_tick(Decimal(ltp), bias)
-        self._states[symbol] = state
+
 
         aligned = (bias == BiasDirection.BULLISH and slot.side == InstrumentSide.CE) or \
                   (bias == BiasDirection.BEARISH and slot.side == InstrumentSide.PE)
+        if aligned and (slot.side in self.aborted_sides or not self.level_reached(slot)):
+            self._status[symbol] = "SIDE ABORTED" if slot.side in self.aborted_sides else "WAITING FOR LEVEL"
+            self._armed[symbol] = True
+            eng.reset_confirmations()
+            self._states.pop(symbol, None)
+            self._condition_flags.pop(symbol, None)
+            return None
+        state = eng.evaluate_tick(Decimal(ltp), bias)
+        self._states[symbol] = state
         if bias != BiasDirection.NEUTRAL and not aligned:
             # Opposite side confirms the matrix only; it is never an execution candidate.
             open_below = eng.open_price is not None and eng.open_price < eng.reference_price
@@ -401,7 +436,7 @@ class MultiStrikeSelector:
             symbol=symbol,
             trigger_price=Decimal(ltp),
             timestamp=now.isoformat(),
-            reason=f"{state.reason} | spot {self.spot_ltp} vs open {self.spot_open} -> {bias.value}",
+            reason=f"{state.reason} | spot {self.spot_ltp} vs window reference {self.window_reference} -> {bias.value}",
         )
         if not self.arbiter.claim_sync(signal):
             self._status[symbol] = "LOST RACE"
@@ -463,6 +498,11 @@ class MultiStrikeSelector:
             return {
                 "side": s.side.value, "offset_points": s.offset_points, "enabled": s.enabled,
                 "strike": s.strike, "symbol": s.symbol, "resolved": s.resolved,
+                "trigger_level": float(self.trigger_level(s)) if self.window_reference is not None else None,
+                "level_eligible": bool(s.enabled and s.resolved and self.spot_ltp is not None
+                                       and self._status.get(s.symbol) != "WAITING FOR FRESH QUOTE"
+                                       and s.side not in self.aborted_sides and self.level_reached(s)
+                                       and self.direction() == (BiasDirection.BULLISH if s.side == InstrumentSide.CE else BiasDirection.BEARISH)),
                 "average": float(
                     s.average if s.average is not None else
                     self.config.ce_default_average if s.side == InstrumentSide.CE
@@ -480,7 +520,9 @@ class MultiStrikeSelector:
                 "is_winner": s.symbol is not None and s.symbol == self.winner_symbol,
             }
         return {
-            "spot_open": float(self.spot_open) if self.spot_open is not None else None,
+            "spot_open": float(self.window_reference) if self.window_reference is not None else None,
+            "window_reference": float(self.window_reference) if self.window_reference is not None else None,
+            "aborted_sides": sorted(side.value for side in self.aborted_sides),
             "spot_ltp": float(self.spot_ltp) if self.spot_ltp is not None else None,
             "direction": self.direction().value,
             "trades_today": self.guard.trades_today,

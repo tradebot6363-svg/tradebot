@@ -18,6 +18,7 @@ import httpx
 from src.brokers.base import IBrokerAdapter
 from src.brokers.kotakneo.auth import KotakNeoAuthenticator, KotakNeoSession
 from src.brokers.models import (
+    quote_timestamp,
     BrokerOrderRequest,
     BrokerOrderResponse,
     BrokerOrderSide,
@@ -521,6 +522,7 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                     symbol=matched.tradingsymbol,
                     ltp=ltp,
                     open=open_px,
+                    observed_at=quote_timestamp(row.get("last_updated") or row.get("timestamp") or row.get("last_traded_time")),
                     bid=bid,
                     ask=ask,
                     depth_qty=depth_qty,

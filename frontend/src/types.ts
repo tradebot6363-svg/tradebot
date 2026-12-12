@@ -1,6 +1,8 @@
 export interface PoolRow {
   side: string;
   offset_points: number;
+  level_eligible: boolean;
+  trigger_level: number | null;
   enabled: boolean;
   strike: number | null;
   symbol: string | null;
@@ -19,6 +21,8 @@ export interface PoolRow {
 }
 
 export interface PoolSnapshot {
+  window_reference: number;
+  aborted_sides: string[];
   spot_open: number | null;
   spot_ltp: number | null;
   direction: string;
@@ -98,6 +102,7 @@ export interface EngineHealth {
 }
 
 export interface TelemetryState {
+  window_reference?: number | null;
   fsm_state: string;
   broker_name: string;
   trade_mode: string;

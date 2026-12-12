@@ -5,7 +5,8 @@ Canonical domain models for broker interactions, independent of specific broker 
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from enum import Enum
 
 class BrokerOrderType(str, Enum):
@@ -68,6 +69,24 @@ class Quote:
     bid: Optional[Decimal] = None
     ask: Optional[Decimal] = None
     depth_qty: Optional[int] = None     # best-bid/ask quantity if available
+    observed_at: Optional[datetime] = None
+
+
+def quote_timestamp(value) -> Optional[datetime]:
+    """Convert exchange timestamps to aware datetimes. Missing timestamps stay unknown."""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, datetime):
+            dt = value
+        elif str(value).isdigit():
+            stamp = int(value)
+            return datetime.fromtimestamp(stamp / 1000 if stamp > 10**12 else stamp, timezone.utc)
+        else:
+            dt = datetime.fromisoformat(str(value))
+        return dt if dt.tzinfo else dt.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 @dataclass

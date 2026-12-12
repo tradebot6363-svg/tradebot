@@ -54,7 +54,7 @@ class OrderExecutionConfig(BaseSettings):
     unfilled_0920_action: str = "CANCEL"
 
 class RiskConfig(BaseSettings):
-    max_trades_per_day: int = 1
+    max_trades_per_day: Optional[int] = Field(default=None, ge=1)
     max_lots_cap: int = 10
     max_order_value_inr: Decimal = Decimal("200000.0")
     max_daily_loss_inr: Decimal = Decimal("5000.0")
@@ -179,7 +179,7 @@ class AppSettings(BaseSettings):
         if "risk" in yaml_data:
             r = yaml_data["risk"]
             settings.risk = RiskConfig(
-                max_trades_per_day=r.get("max_trades_per_day", 1),
+                max_trades_per_day=r.get("max_trades_per_day"),
                 max_lots_cap=r.get("max_lots_cap", 10),
                 max_order_value_inr=Decimal(str(r.get("max_order_value_inr", 200000.0))),
                 max_daily_loss_inr=Decimal(str(r.get("max_daily_loss_inr", 5000.0))),

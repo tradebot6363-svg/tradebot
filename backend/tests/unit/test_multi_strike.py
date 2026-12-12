@@ -45,7 +45,7 @@ def test_strike_buttons_resolve_from_open():
 
 def test_upward_move_only_calls_trade_and_one_winner():
     sel = make(); open_all(sel)
-    sel.on_spot_tick(D("25030"))                       # market above open
+    sel.on_spot_tick(D("25250"))                       # first CE level
     confirm_opposite(sel, InstrumentSide.CE)
     ce = sel.config.ce_slots[0].symbol
     assert sel.on_option_tick(ce, D("101"), T(3)) is None   # 1/2
@@ -60,7 +60,7 @@ def test_upward_move_only_calls_trade_and_one_winner():
 
 def test_puts_never_trade_in_an_up_move():
     sel = make(); open_all(sel)
-    sel.on_spot_tick(D("25030"))
+    sel.on_spot_tick(D("25050"))
     pe = sel.config.pe_slots[0].symbol
     for k in range(1, 6):
         assert sel.on_option_tick(pe, D("120"), T(k)) is None
@@ -68,7 +68,7 @@ def test_puts_never_trade_in_an_up_move():
 
 def test_downward_move_selects_put():
     sel = make(); open_all(sel)
-    sel.on_spot_tick(D("24970"))
+    sel.on_spot_tick(D("24900"))
     confirm_opposite(sel, InstrumentSide.PE)
     pe = sel.config.pe_slots[1].symbol
     sel.on_option_tick(pe, D("101"), T(3))
@@ -93,7 +93,7 @@ def test_deadband_filters_small_moves():
 
 
 def test_first_confirmed_strike_wins_race():
-    sel = make(); open_all(sel); sel.on_spot_tick(D("25040"))
+    sel = make(); open_all(sel); sel.on_spot_tick(D("25500"))
     confirm_opposite(sel, InstrumentSide.CE)
     a, b = sel.config.ce_slots[0].symbol, sel.config.ce_slots[1].symbol
     sel.on_option_tick(a, D("101"), T(3)); sel.on_option_tick(b, D("101"), T(3))
@@ -103,14 +103,14 @@ def test_first_confirmed_strike_wins_race():
 
 
 def test_window_is_seconds_accurate():
-    sel = make(); open_all(sel); sel.on_spot_tick(D("25040"))
+    sel = make(); open_all(sel); sel.on_spot_tick(D("25250"))
     ce = sel.config.ce_slots[0].symbol
     assert sel.on_option_tick(ce, D("101"), T(30, minute=20)) is None     # 09:20:30 -> outside
     assert sel.on_option_tick(ce, D("101"), T(0, minute=14)) is None       # 09:14:00 -> before
 
 
 def test_condition1_option_open_below_average_blocks_entry():
-    sel = make(); open_all(sel, ce_open="90"); sel.on_spot_tick(D("25040"))
+    sel = make(); open_all(sel, ce_open="90"); sel.on_spot_tick(D("25250"))
     ce = sel.config.ce_slots[0].symbol
     for k in (1, 2, 3):
         assert sel.on_option_tick(ce, D("120"), T(k)) is None
@@ -118,7 +118,7 @@ def test_condition1_option_open_below_average_blocks_entry():
 
 # ---------------- NO CONSECUTIVE ENTRY ----------------
 def test_default_is_one_entry_per_day_even_after_exit():
-    sel = make(max_trades=1); open_all(sel); sel.on_spot_tick(D("25040"))
+    sel = make(max_trades=1); open_all(sel); sel.on_spot_tick(D("25250"))
     confirm_opposite(sel, InstrumentSide.CE)
     ce = sel.config.ce_slots[0].symbol
     sel.on_option_tick(ce, D("101"), T(3)); assert sel.on_option_tick(ce, D("102"), T(4))
@@ -141,7 +141,7 @@ def test_second_trade_requires_window_replacement_and_gap():
         EntryGuard(max_trades_per_day=None, min_gap_seconds_between_entries=20, one_trade_per_window=True),
     )
     sel.start_session(D("25000"))
-    open_all(sel); sel.on_spot_tick(D("25040"))
+    open_all(sel); sel.on_spot_tick(D("25250"))
     confirm_opposite(sel, InstrumentSide.CE)
     ce = sel.config.ce_slots[0].symbol
     sel.on_option_tick(ce, D("101"), T(3)); assert sel.on_option_tick(ce, D("102"), T(4))
@@ -163,7 +163,7 @@ def test_second_trade_requires_window_replacement_and_gap():
 
 def test_restart_cannot_create_second_entry():
     sel = make(max_trades=1)                           # brand-new process after a crash
-    open_all(sel); sel.on_spot_tick(D("25040"))
+    open_all(sel); sel.on_spot_tick(D("25250"))
     sel.restore_after_restart(trades_today=1, position_open=False, now=T(5))
     for s in sel.config.ce_slots:
         for k in (6, 7, 8):
@@ -172,7 +172,7 @@ def test_restart_cannot_create_second_entry():
 
 def test_restart_with_open_position_blocks_entry():
     sel = make(max_trades=3)
-    open_all(sel); sel.on_spot_tick(D("25040"))
+    open_all(sel); sel.on_spot_tick(D("25250"))
     sel.restore_after_restart(trades_today=1, position_open=True, now=T(5))
     ce = sel.config.ce_slots[0].symbol
     for k in (6, 7, 8):
@@ -244,7 +244,7 @@ def test_dual_confirmation_requires_opposite_side_condition_and_fresh_tick():
     )
     sel = MultiStrikeSelector(cfg, RaceArbiter("09:15", "09:20"), EntryGuard())
     sel.start_session(D("25000")); open_all(sel, ce_open="105", pe_open="90")
-    sel.on_spot_tick(D("25030"))
+    sel.on_spot_tick(D("25050"))
     ce = sel.config.ce_slots[0].symbol
     pe = sel.config.pe_slots[0].symbol
     # CE primary condition qualifies, but no PE confirmation has been observed.
@@ -268,7 +268,7 @@ def test_dual_confirmation_requires_consecutive_ticks_and_resets_on_failure():
     )
     sel = MultiStrikeSelector(cfg, RaceArbiter("09:15", "09:20"), EntryGuard())
     sel.start_session(D("25000")); open_all(sel, ce_open="105", pe_open="90")
-    sel.on_spot_tick(D("25030"))
+    sel.on_spot_tick(D("25050"))
     ce, pe = cfg.ce_slots[0].symbol, cfg.pe_slots[0].symbol
 
     sel.on_option_tick(ce, D("101"), T(1))
@@ -302,7 +302,7 @@ def test_dual_confirmation_expires_when_opposite_feed_is_stale():
     )
     sel = MultiStrikeSelector(cfg, RaceArbiter("09:15", "09:20"), EntryGuard())
     sel.start_session(D("25000")); open_all(sel, ce_open="105", pe_open="90")
-    sel.on_spot_tick(D("25030"))
+    sel.on_spot_tick(D("25050"))
     ce = sel.config.ce_slots[0].symbol
     pe = sel.config.pe_slots[0].symbol
     sel.on_option_tick(pe, D("90"), T(1))

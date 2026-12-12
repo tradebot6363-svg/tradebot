@@ -179,7 +179,8 @@ class OrderRepository:
             if o.status == "CANCELLED" and int(o.filled_quantity or 0) == 0:
                 continue
             if o.trigger_window_start and o.trigger_window_end:
-                if o.trigger_window_start == window_start and o.trigger_window_end == window_end:
+                if (RaceArbiter._to_seconds(o.trigger_window_start) < w_end
+                        and w_start < RaceArbiter._to_seconds(o.trigger_window_end)):
                     return True
                 continue
             if o.submitted_at is not None:

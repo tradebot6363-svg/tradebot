@@ -30,6 +30,8 @@ from src.core.calendar import is_trading_day
 from src.core.charges import round_trip_charges, partial_exit_charges
 from src.core.clock import IClock, IST
 from src.core.entry_guard import EntryGuard
+from src.core.conditions import InstrumentSide
+from src.storage.models import TradingWindowState
 from src.core.fsm import BotLifecycleFSM, BotState
 from src.core.multi_strike import MultiStrikeSelector, StrikePoolConfig
 from src.core.race_arbiter import ExecutionSignal, RaceArbiter
@@ -108,6 +110,8 @@ class DayContext:
         self.last_quote_warn_at: Optional[datetime] = None
         self.stale_alerted = False
         self.spot_open: Optional[Decimal] = None
+        self.window_reference: Optional[Decimal] = None
+        self.saved_aborts: set[InstrumentSide] = set()
 
     @property
     def position(self) -> Optional[ActivePosition]:
@@ -263,6 +267,8 @@ class TradingEngine:
                 and now.time() < eod_t
                 and new_end_sec > now_sec
             ):
+                if self.guard.window_traded and new_start_sec < RaceArbiter._to_seconds(self.arbiter.window_end):
+                    raise TriggerWindowValidationError("A new window must start at or after the traded window ends.")
                 if self.guard.window_traded and new_start_sec <= now_sec:
                     raise TriggerWindowValidationError(
                         f"Current window already traded. A replacement window for today must start strictly after the current time (at or after {next_hhmm})."
@@ -289,6 +295,7 @@ class TradingEngine:
                 )
                 return session_is_open
 
+            start_changed = start_time != self.arbiter.window_start
             replacing_traded_window = self.guard.window_traded
             self.arbiter.set_window(start_time, end_time)
             if ctx and ctx.params:
@@ -314,7 +321,16 @@ class TradingEngine:
                     self._last_trade_cutoff_sec = max(self._last_trade_cutoff_sec or 0, now_sec)
                 self.guard.on_window_replaced()
                 self.arbiter.reopen()
-                if self.selector:
+                if ctx and start_changed:
+                    ctx.open_captured = False
+                    ctx.window_reference = None
+                    ctx.saved_aborts.clear()
+                    ctx.opened.clear()
+                    ctx.slot_insts.clear()
+                    self.selector = None
+                    self.state.update(window_reference=None, pool=None, bias="NEUTRAL",
+                                      bias_rationale="Waiting for window reference")
+                elif self.selector:
                     self.selector.on_window_replaced()
             elif self.guard.window_traded or self._kill_switch_sealed or new_end_sec <= now_sec:
                 self.arbiter.seal_window()
@@ -330,13 +346,14 @@ class TradingEngine:
                 "Market open could not be captured inside the trigger window",
                 "Saved market open restored; trigger window has ended",
             }
+            if start_changed:
+                window_skip_reasons.add("Missed opening quote for this trading window")
             if session_is_open and ctx and ctx.skip_reason in window_skip_reasons:
                 ctx.skip_reason = None
 
             if (
                 ctx_is_today
                 and ctx
-                and ctx.open_captured
                 and session_is_open
                 and self.fsm.current_state == BotState.MONITORING_EOD
                 and not self.paused
@@ -420,6 +437,9 @@ class TradingEngine:
                 if underlying_changed:
                     ctx.open_captured = False
                     ctx.spot_open = None
+                    ctx.window_reference = None
+                    ctx.saved_aborts.clear()
+                    self.state["window_reference"] = None
                     ctx.slot_insts = {}
                     ctx.opened = set()
                     self.selector = None
@@ -622,7 +642,15 @@ class TradingEngine:
         if t < open_t and not ctx.positions:
             self._message = f"Waiting for market open {sched.market_open_time}"
             return
-        if not ctx.open_captured and not ctx.positions:
+        if open_t <= t < window_end_t and ctx.spot and ctx.spot_open is None:
+            spot_quote = quotes.get(ctx.spot.tradingsymbol)
+            if spot_quote and spot_quote.open and spot_quote.open > 0:
+                async with self.session_factory() as sess:
+                    await MarketOpenRepository.save(sess, now.date().isoformat(), now, spot_quote.open,
+                                                    "PENDING", f"Official session open {spot_quote.open}")
+                ctx.spot_open = spot_quote.open
+                self.state["spot_open"] = float(spot_quote.open)
+        if not ctx.open_captured and (not ctx.positions or open_t <= t < window_end_t):
             if t >= window_end_t:
                 ctx.skip_reason = (
                     "Saved market open restored; trigger window has ended"
@@ -634,6 +662,9 @@ class TradingEngine:
             if not ctx.open_captured:
                 return
 
+        if (self.selector and ctx.spot and ctx.spot.tradingsymbol in quotes
+                and self.arbiter.is_within_window(now.strftime("%H:%M:%S"))):
+            await self._observe_spot(quotes[ctx.spot.tradingsymbol])
         if self.fsm.current_state == BotState.EVALUATING_TRIGGERS and self.selector and not self.paused and not ctx.pending and not ctx.positions and not ctx.untracked_position and not self._health_entry_lock and not self._manual_entry_lock:
             if self.guard.window_traded or self.arbiter.is_sealed:
                 self.arbiter.seal_window()
@@ -673,7 +704,8 @@ class TradingEngine:
                 sub_utc = o.submitted_at if o.submitted_at.tzinfo else o.submitted_at.replace(tzinfo=timezone.utc)
                 sub = sub_utc.astimezone(IST)
                 sec = RaceArbiter._to_seconds(sub.strftime("%H:%M:%S"))
-                last_cutoff = max(last_cutoff or 0, sec)
+                cutoff = RaceArbiter._to_seconds(o.trigger_window_end) - 1 if o.trigger_window_end else sec
+                last_cutoff = max(last_cutoff or 0, cutoff)
 
         nxt = {BotState.MONITORING_EOD: BotState.ARCHIVING_AND_BACKUP, BotState.ARCHIVING_AND_BACKUP: BotState.SYSTEM_IDLE,
                BotState.SYSTEM_IDLE: BotState.WAITING_FOR_INPUT}
@@ -692,7 +724,8 @@ class TradingEngine:
         self.state["bias_rationale"] = "Waiting for the market open"
         self.state["pool"] = None
         self.arbiter.reset_for_new_day()
-        self.guard.max_trades_per_day = None
+        self.guard.max_trades_per_day = self.settings.risk.max_trades_per_day
+        self.state["window_reference"] = None
         self.guard.reset_for_new_day()
         self._kill_switch_sealed = False
         self._last_trade_cutoff_sec = last_cutoff
@@ -842,7 +875,7 @@ class TradingEngine:
             ctx = self.ctx
             if not ctx or not ctx.prepared or not ctx.open_captured or not self.selector:
                 return
-            if ctx.spot_open is None:
+            if ctx.window_reference is None:
                 raise RuntimeError("Cannot apply live strike changes: captured market-open baseline is missing")
             # Build a replacement selector before mutating live state. If resolution fails,
             # the old selector and subscriptions remain untouched.
@@ -852,7 +885,8 @@ class TradingEngine:
                 strike_step=int(ctx.params.get("strike_step", 50)),
             )
             previous_selector = self.selector
-            slots = replacement.start_session(ctx.spot_open, ctx.instruments, ctx.date)
+            slots = replacement.start_session(ctx.window_reference, ctx.instruments, ctx.date)
+            replacement.aborted_sides.update(previous_selector.aborted_sides)
             # Preserve the day's already-awarded execution token across a live edit.
             replacement.winner_symbol = previous_selector.winner_symbol
             new_instruments: Dict[str, InstrumentInfo] = {}
@@ -898,6 +932,14 @@ class TradingEngine:
         broker_started = monotonic_time.perf_counter()
         quotes = await self.broker.get_quotes(self._poll_set())
         self._last_broker_latency_ms = round((monotonic_time.perf_counter() - broker_started) * 1000, 2)
+        received = self.clock.now()
+        timeout = self.settings.system.stale_feed_timeout_seconds
+        quotes = {sym: q for sym, q in quotes.items() if q.ltp > 0 and
+                  (q.observed_at is None or 0 <= (received - q.observed_at).total_seconds() <= timeout)}
+        if ctx.spot and self.arbiter.window_start != self.settings.schedule.market_open_time:
+            spot = quotes.get(ctx.spot.tradingsymbol)
+            if spot and spot.observed_at is None:
+                quotes.pop(ctx.spot.tradingsymbol)
         if quotes:
             for sym, q in quotes.items():
                 self.feed.on_tick_received(sym, q.ltp)
@@ -925,20 +967,39 @@ class TradingEngine:
     async def _capture_open(self, now: datetime, quotes: Dict[str, Quote]) -> None:
         ctx = self.ctx
         q = quotes.get(ctx.spot.tradingsymbol)
-        if q is None:
-            self._message = "Waiting for spot quote at the open"
+        start = datetime.combine(now.date(), _t(self.arbiter.window_start), tzinfo=IST)
+
+        if now < start:
+            self._message = f"Waiting for window start {self.arbiter.window_start}"
             return
-        # The strategy baseline must be the broker-provided session open, not a later LTP.
-        # If the official open is unavailable, wait for a valid quote instead of fabricating it.
-        if q.open is None or q.open <= 0:
-            self._message = "Waiting for verified official market-open price"
-            return
-        spot_open = q.open
-        ctx.spot_open = D(str(spot_open))
+
+        # Restore first. An end-time edit retains the same opening observation.
+        async with self.session_factory() as sess:
+            key = self._window_key()
+            row = await sess.get(TradingWindowState, key)
+            if row is None:
+                if self.arbiter.window_start == self.settings.schedule.market_open_time:
+                    reference = ctx.spot_open
+                elif (now - start).total_seconds() > self.settings.system.stale_feed_timeout_seconds:
+                    ctx.skip_reason = "Missed opening quote for this trading window"
+                    self._message = ctx.skip_reason
+                    self.log("WARNING", "STRATEGY", "WINDOW_REFERENCE_MISSED", ctx.skip_reason)
+                    return
+                else:
+                    reference = q.ltp if q and q.observed_at and q.observed_at >= start else None
+                if reference is None:
+                    self._message = "Window reference unavailable: waiting for verified opening quote"
+                    return
+                row = TradingWindowState(**key, reference=reference)
+                sess.add(row)
+                await sess.commit()
+            ctx.window_reference = row.reference
+            ctx.saved_aborts = {side for side, aborted in ((InstrumentSide.CE, row.ce_aborted),
+                                                          (InstrumentSide.PE, row.pe_aborted)) if aborted}
         self._advance(BotState.CAPTURING_OPEN)
         ctx.params = dict(self.get_params())                 # frozen for the session
         pool = copy.deepcopy(self.get_pool())
-        self.arbiter.set_window(ctx.params.get("trigger_window_start", "09:15"), ctx.params.get("trigger_window_end", "09:20"))
+        ctx.params.update(trigger_window_start=self.arbiter.window_start, trigger_window_end=self.arbiter.window_end)
         try:
             self.selector = MultiStrikeSelector(pool, self.arbiter, self.guard,
                                                 underlying=ctx.params.get("underlying", "NIFTY"),
@@ -947,7 +1008,8 @@ class TradingEngine:
             ctx.skip_reason = f"Strike pool invalid: {exc}"
             self.log("CRITICAL", "STRATEGY", "POOL_INVALID", ctx.skip_reason)
             return
-        slots = self.selector.start_session(D(str(spot_open)), ctx.instruments, now.date())
+        slots = self.selector.start_session(ctx.window_reference, ctx.instruments, now.date())
+        self.selector.aborted_sides.update(ctx.saved_aborts)
         for s in slots:
             if not s.enabled:
                 continue
@@ -965,22 +1027,42 @@ class TradingEngine:
                 window_traded=self.guard.window_traded,
             )
         ctx.open_captured = True
-        async with self.session_factory() as sess:
-            await MarketOpenRepository.save(sess, now.date().isoformat(), now, D(str(spot_open)), "PENDING",
-                                            f"Session open captured at {spot_open}")
+
         self._advance(BotState.EVALUATING_TRIGGERS)
-        self.state["spot_open"] = float(spot_open)
+        self.state["window_reference"] = float(ctx.window_reference)
         self.log("INFO", "STRATEGY", "OPEN_CAPTURED",
-                 f"Market open {spot_open} | CE strikes {[s.strike for s in pool.ce_slots]} | PE strikes {[s.strike for s in pool.pe_slots]}")
+                 f"Window reference {ctx.window_reference} | CE strikes {[s.strike for s in pool.ce_slots]} | PE strikes {[s.strike for s in pool.pe_slots]}")
+
+    def _window_key(self):
+        return dict(trading_date=self.ctx.date.isoformat(), exchange=self.ctx.prepared_exchange,
+                    underlying=self.ctx.prepared_underlying, window_start=self.arbiter.window_start)
+
+    async def _observe_spot(self, quote):
+        sel, ctx = self.selector, self.ctx
+        sel.on_spot_tick(quote.ltp)
+        new_aborts = sel.aborted_sides - ctx.saved_aborts
+        if new_aborts:
+            async with self.session_factory() as sess:
+                row = await sess.get(TradingWindowState, self._window_key())
+                row.ce_aborted = InstrumentSide.CE in sel.aborted_sides
+                row.pe_aborted = InstrumentSide.PE in sel.aborted_sides
+                await sess.commit()
+            for side in new_aborts:
+                levels = [sel.trigger_level(slot) for slot in sel.slots if slot.enabled and slot.side == side]
+                boundary = max(levels) if side == InstrumentSide.CE else min(levels)
+                self.log("WARNING", "STRATEGY", "SIDE_OVERSHOOT",
+                         f"{side.value} entries aborted for this window: spot {quote.ltp} passed {boundary}")
+            ctx.saved_aborts.update(new_aborts)
 
     # =================================================================== evaluation / entry
     async def _evaluate(self, now: datetime, quotes: Dict[str, Quote]) -> None:
         ctx, sel = self.ctx, self.selector
         spot_q = quotes.get(ctx.spot.tradingsymbol) if ctx.spot else None
         if spot_q is None:
+            sel.mark_feed_missing(list(ctx.slot_insts))
             self.log("WARNING", "FEED", "SPOT_QUOTE_MISSING", "Spot quote missing; strategy evaluation skipped for this cycle.")
             return
-        sel.on_spot_tick(spot_q.ltp)
+
         required_symbols = [
             slot.symbol for slot in sel.slots
             if slot.enabled and slot.resolved and slot.symbol
@@ -1034,7 +1116,7 @@ class TradingEngine:
         async with self.session_factory() as s:
             placed = await self.om.execute_entry(
                 s, now.date().isoformat(), signal.symbol, qty, eo.order_type, signal.trigger_price,
-                eo.limit_buffer_points, params.get("exchange", "NFO"), max_entries=None, tick=inst.tick_size,
+                eo.limit_buffer_points, params.get("exchange", "NFO"), max_entries=self.guard.max_trades_per_day, tick=inst.tick_size,
                 window_start=self.arbiter.window_start, window_end=self.arbiter.window_end)
         if placed is None:
             if self._manual_entry_lock:
@@ -1051,7 +1133,7 @@ class TradingEngine:
             self.log("CRITICAL", "EXECUTION", "ENTRY_REJECTED", f"{signal.symbol}: broker rejected the entry; trade returned.")
             await self._notify(f"TradeBot: entry REJECTED for {signal.symbol}")
             return
-        entry_sec = RaceArbiter._to_seconds(now.strftime("%H:%M:%S"))
+        entry_sec = RaceArbiter._to_seconds(self.arbiter.window_end) - 1
         self._last_trade_cutoff_sec = max(self._last_trade_cutoff_sec or 0, entry_sec)
         ctx.pending = PendingEntry(placed, inst, qty, signal.trigger_price)
         self.log("INFO", "EXECUTION", "ORDER_PLACED", f"BUY {qty} {signal.symbol} ({eo.order_type}) id={placed.broker_order_id}")
@@ -1609,13 +1691,14 @@ class TradingEngine:
         st["trading_day"] = bool(ctx and ctx.trading_day)
         st["message"] = self._message
         st["trades_today"] = self.guard.trades_today
-        if sel and sel.spot_open is not None:
-            st["spot_open"] = float(sel.spot_open)
+        if sel and sel.window_reference is not None:
+            st["window_reference"] = float(sel.window_reference)
             direction = sel.direction()
             st["bias"] = direction.value
-            diff = (sel.spot_ltp or sel.spot_open) - sel.spot_open
-            st["bias_rationale"] = f"Spot {sel.spot_ltp} vs open {sel.spot_open} ({'+' if diff >= 0 else ''}{diff} pts) -> {direction.value}"
+            diff = (sel.spot_ltp or sel.window_reference) - sel.window_reference
+            st["bias_rationale"] = f"Spot {sel.spot_ltp} vs window reference {sel.window_reference} ({diff:+} pts) -> {direction.value}"
             st["pool"] = sel.snapshot()
+            st["pool"]["spot_open"] = st.get("spot_open")
         positions = list(ctx.positions.values()) if ctx else []
         position_payloads = []
         for pos in positions:

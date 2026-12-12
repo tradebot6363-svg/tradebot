@@ -129,7 +129,7 @@ class _MultiExchangeFakeData(IBrokerAdapter):
             if inst.tradingsymbol in self.spots:
                 px = self.spots[inst.tradingsymbol]
                 op = self.spot_opens.get(inst.tradingsymbol, px)
-                out[inst.tradingsymbol] = Quote(symbol=inst.tradingsymbol, ltp=px, open=op, bid=px, ask=px, depth_qty=1000)
+                out[inst.tradingsymbol] = Quote(symbol=inst.tradingsymbol, ltp=px, open=op, bid=px, ask=px, depth_qty=1000, observed_at=getattr(self, "observed_at", None))
             else:
                 ltp = self.opt.get(inst.tradingsymbol, D("110"))
                 op = self.opt_open.get(inst.tradingsymbol, D("110"))
@@ -236,6 +236,7 @@ def test_live_exchange_and_underlying_switch_reloads_without_restart(tmp_path):
 
         async def at(hh: int, mm: int, ss: int = 0):
             clock.set_time(datetime.combine(today, datetime.min.time()).replace(hour=hh, minute=mm, second=ss, tzinfo=IST))
+            data.observed_at = clock.now()
             await engine.step()
 
         try:
@@ -303,7 +304,7 @@ def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp
         test_session_factory = async_sessionmaker(test_engine, expire_on_commit=False)
 
         data = _MultiExchangeFakeData(today)
-        data.spots["Nifty 50"] = D("25020")
+        data.spots["Nifty 50"] = D("25050")
         for inst in data.nfo_insts:
             if inst.name == "NIFTY":
                 if inst.instrument_type == "CE":
@@ -326,7 +327,7 @@ def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp
             "underlying": "NIFTY",
             "strike_step": 50,
             "trigger_window_start": "09:15",
-            "trigger_window_end": "11:30",
+            "trigger_window_end": "09:17",
         }
         pool = StrikePoolConfig.default(ce_avg=D("100"), pe_avg=D("95"))
         notifier = type("N", (), {"send_message": lambda self, text: asyncio.sleep(0)})()
@@ -347,6 +348,7 @@ def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp
 
         async def at(hh: int, mm: int, ss: int = 0):
             clock.set_time(datetime.combine(today, datetime.min.time()).replace(hour=hh, minute=mm, second=ss, tzinfo=IST))
+            data.observed_at = clock.now()
             await engine.step()
 
         try:
@@ -404,10 +406,14 @@ def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp
 
             # Inside 09:17-11:30: 2 consecutive qualifying ticks trigger Trade #2
             data.opt["NIFTY25050CE"] = D("127")
+            data.spots["Nifty 50"] = D("25001")
             await at(9, 17, 0)
+            data.spots["Nifty 50"] = D("25051")
             data.opt["NIFTY25050CE"] = D("128")
             await at(9, 17, 1)
+            data.opt["NIFTY25050CE"] = D("129")
             await at(9, 17, 2)
+            await at(9, 17, 3)
             assert engine.fsm.current_state == BotState.POSITION_ACTIVE, (
                 engine.fsm.current_state,
                 engine.guard.trades_today,
@@ -417,7 +423,7 @@ def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp
             assert engine.guard.trades_today == 2
 
             # Close 2nd trade (entry 128.25 + target 40 = 168.25) -> window #2 sealed into MONITORING_EOD
-            data.opt["NIFTY25050CE"] = D("169")
+            data.opt["NIFTY25050CE"] = D("170")
             await at(9, 17, 5)
             assert engine.ctx.position is None
             assert engine.guard.trades_today == 2

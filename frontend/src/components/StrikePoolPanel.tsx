@@ -39,9 +39,9 @@ export const StrikePoolPanel: React.FC = () => {
         const d = await res.json();
         if (!res.ok) throw new Error(typeof d.detail === 'string' ? d.detail : 'Unable to load strike pool');
         if (active) setPool(d.pool);
-        // Prefer the actual captured market open over the illustrative preview default.
+        // Prefer the actual captured window reference over the illustrative preview default.
         const status = await apiFetch('/api/monitor/status').then(r => r.ok ? r.json() : null).catch(() => null);
-        if (active && Number(status?.spot_open) > 0) setSpotOpen(Number(status.spot_open));
+        if (active && Number(status?.window_reference) > 0) setSpotOpen(Number(status.window_reference));
       } catch (e) { if (active) setErrors([(e as Error).message]); }
       finally { if (active) setLoading(false); }
     })();
@@ -76,7 +76,7 @@ export const StrikePoolPanel: React.FC = () => {
       });
       if (!pool[side].some(x => x.enabled)) out.push(`Enable at least one ${side.toUpperCase()} slot.`);
     }
-    if (!Number.isFinite(spotOpen) || spotOpen <= 0) out.push('Preview market open must be greater than zero.');
+    if (!Number.isFinite(spotOpen) || spotOpen <= 0) out.push('Preview window reference must be greater than zero.');
     if (!Number.isFinite(pool.ce_default_average) || pool.ce_default_average <= 0) out.push('Default CE average must be greater than zero.');
     if (!Number.isFinite(pool.pe_default_average) || pool.pe_default_average <= 0) out.push('Default PE average must be greater than zero.');
     if (!Number.isInteger(pool.confirm_ticks) || pool.confirm_ticks < 1 || pool.confirm_ticks > 10) out.push('Confirm ticks must be between 1 and 10.');
@@ -114,7 +114,7 @@ export const StrikePoolPanel: React.FC = () => {
     const isCall = side === 'ce';
     const slots = pool[side];
     const sideTitle = isCall ? 'CALL OPTIONS' : 'PUT OPTIONS';
-    const sideHint = isCall ? 'Evaluated when market moves above open' : 'Evaluated when market moves below open';
+    const sideHint = isCall ? 'Evaluated when market moves above reference' : 'Evaluated when market moves below reference';
     return (
       <section className={`rounded-2xl border ${isCall ? 'border-emerald-200' : 'border-rose-200'} bg-white shadow-sm overflow-hidden`}>
         <div className={`px-4 py-4 ${isCall ? 'bg-emerald-50/80' : 'bg-rose-50/80'} border-b ${isCall ? 'border-emerald-100' : 'border-rose-100'}`}>
@@ -147,7 +147,7 @@ export const StrikePoolPanel: React.FC = () => {
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-500">Offset from market open</label>
+                  <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-500">Offset from window reference</label>
                   <div className="flex items-center gap-1.5">
                     <button type="button" aria-label="Decrease offset" onClick={() => patch(side, i, { offset_points: slot.offset_points - step })} className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"><Minus className="h-4 w-4" /></button>
                     <input type="number" step={step} value={slot.offset_points} onChange={e => patch(side, i, { offset_points: e.target.value === '' ? 0 : Number(e.target.value) })} className="h-10 min-w-0 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:opacity-50" aria-label={`${side.toUpperCase()} slot ${i + 1} offset`} disabled={!slot.enabled} />
@@ -186,8 +186,8 @@ export const StrikePoolPanel: React.FC = () => {
           <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700"><RefreshCw className="h-3.5 w-3.5" /> Live pool edits enabled</span>
         </div>
         <div className="mt-4 grid grid-cols-1 gap-2 rounded-xl bg-slate-50 p-3 sm:grid-cols-[220px_1fr] sm:items-center">
-          <label className="text-xs font-semibold text-slate-600" htmlFor="strike-preview-open">Preview market open</label>
-          <div className="flex flex-wrap items-center gap-3"><input id="strike-preview-open" type="number" min="0.01" value={spotOpen} onChange={e => setSpotOpen(Number(e.target.value))} className="h-10 w-full max-w-[180px] rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /><span className="text-[11px] text-slate-500">Preview only. The engine captures the actual market open.</span></div>
+          <label className="text-xs font-semibold text-slate-600" htmlFor="strike-preview-open">Preview window reference</label>
+          <div className="flex flex-wrap items-center gap-3"><input id="strike-preview-open" type="number" min="0.01" value={spotOpen} onChange={e => setSpotOpen(Number(e.target.value))} className="h-10 w-full max-w-[180px] rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /><span className="text-[11px] text-slate-500">Preview only. The engine captures the actual window reference.</span></div>
         </div>
       </div>
       <div className="grid grid-cols-1 gap-4 p-4 sm:p-5 xl:grid-cols-2">{renderSide('ce')}{renderSide('pe')}</div>
