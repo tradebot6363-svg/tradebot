@@ -23,6 +23,7 @@ const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string; paired: boo
           <tr className="text-slate-500 text-left">
             {!paired && <><th>Spot level</th><th>Eligible</th></>}<th className="py-1 pr-2">Strike</th><th className="pr-2">Open</th><th className="pr-2">LTP</th>
             <th className="pr-2">Avg</th><th className="pr-2">{paired ? 'Open filter / opposite below open' : 'Open vs Avg'}</th><th className="pr-2">LTP vs Avg</th>
+            {paired && <><th>Above open</th><th>Crossed</th><th>Quote time</th></>}
             <th className="pr-2">Ticks</th><th className="pr-2">Opposite ticks</th><th>Status</th>
           </tr>
         </thead>
@@ -36,9 +37,10 @@ const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string; paired: boo
               <td className="pr-2">{r.average?.toFixed(2) ?? '--'}</td>
               <td className="pr-2"><Flag ok={r.cond1_open_vs_avg} /></td>
               <td className="pr-2"><Flag ok={r.cond2_ltp_vs_avg} /></td>
+              {paired && <><td>{r.candidate_above_open == null ? '--' : <Flag ok={r.candidate_above_open} />}</td><td>{r.crossed_average == null ? '--' : <Flag ok={r.crossed_average} />}</td><td>{r.quote_fresh ? r.observed_at : 'Waiting'}</td></>}
               <td className="pr-2">{r.confirmations}/{r.required_confirmations}</td>
               <td className="pr-2">{r.dual_confirmations}/{r.required_confirmations}{r.dual_confirmed ? ' ✓' : ''}</td>
-              <td className="flex items-center gap-1">{r.is_winner && <Award className="w-3.5 h-3.5 text-emerald-300" />}{r.status}</td>
+              <td className="flex items-center gap-1">{r.is_winner && <Award className="w-3.5 h-3.5 text-emerald-300" />}{r.execution_status ?? r.status}</td>
             </tr>
           ))}
         </tbody>
@@ -58,7 +60,7 @@ export const ConditionMatrix: React.FC<Props> = ({ pool, message }) => {
   return (
     <div className="space-y-3">
       <div className="text-xs text-slate-400 mono">
-        Window reference {pool.window_reference ?? '--'} | Spot {pool.spot_ltp ?? '--'} | Direction {pool.direction} | Trades {pool.trades_today}{pool.window_start && pool.window_end ? ` | Window ${pool.window_start}–${pool.window_end}` : ''} | Guard {pool.guard_state} | Aborted sides {pool.aborted_sides?.join(", ") || "none"}
+        Window reference {pool.window_reference ?? '--'} | Spot {pool.spot_ltp ?? '--'} | Direction {pool.direction} | Trades {pool.trades_today}{pool.window_start && pool.window_end ? ` | Window ${pool.window_start}–${pool.window_end}` : ''} | Guard {pool.guard_state}{pool.strategy_version !== 'paired_v1' && ` | Aborted sides ${pool.aborted_sides?.join(", ") || "none"}`}
       </div>
       <div className="text-xs text-slate-400">
         {pool.strategy_version === 'paired_v1' ? 'Paired premiums: candidate opens below average and crosses up. Opposite trades below its open and average.' : <>Matrix: the direction-aligned option must be Open &gt; Avg and LTP &gt; Avg; an opposite-side option must be Open &lt; Avg and LTP &lt; Avg.

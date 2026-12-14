@@ -14,6 +14,7 @@ Notes
     can be safely updated live while the bot is flat and has not traded.
 """
 import asyncio
+from contextlib import nullcontext
 import copy
 import logging
 import time as monotonic_time
@@ -229,6 +230,7 @@ class TradingEngine:
         start_time: str,
         end_time: str,
         on_commit: Optional[Callable[[], Awaitable[None]]] = None,
+        lock_held: bool = False,
     ) -> bool:
         """Persist and apply a trigger-window replacement atomically with Option A validations."""
         try:
@@ -241,7 +243,7 @@ class TradingEngine:
         except ValueError as exc:
             raise TriggerWindowValidationError(str(exc)) from exc
 
-        async with self._lock:
+        async with (nullcontext() if lock_held else self._lock):
             ctx = self.ctx
             if ctx and (ctx.pending or ctx.positions or ctx.untracked_position):
                 raise TriggerWindowUpdateRejected(
@@ -383,9 +385,9 @@ class TradingEngine:
         if callable(reconcile):
             await reconcile(list(instruments))
 
-    async def apply_live_params(self, params: Dict[str, Any]) -> bool:
+    async def apply_live_params(self, params: Dict[str, Any], lock_held: bool = False) -> bool:
         """Apply live parameter updates while flat without altering window seal state."""
-        async with self._lock:
+        async with (nullcontext() if lock_held else self._lock):
             ctx = self.ctx
             if not ctx or ctx.pending or ctx.positions or ctx.untracked_position:
                 return False
@@ -538,6 +540,10 @@ class TradingEngine:
                 self._last_cycle_error = f"{type(exc).__name__}: {exc}"[:500]
                 if self._consecutive_cycle_failures >= 3:
                     self._health_entry_lock = True
+                if (isinstance(self.selector, PairedSelector) and self.guard.state.value == "ENTRY_PENDING"
+                        and self.ctx and self.ctx.pending is None):
+                    self._manual_entry_lock = True
+                    self.log("CRITICAL", "EXECUTION", "ENTRY_OUTCOME_UNKNOWN", "Entry processing failed after a signal claim; entries locked pending reconciliation.")
                 logger.exception("Engine step failed (consecutive=%d)", self._consecutive_cycle_failures)
                 self.log("ERROR", "ENGINE", "STEP_FAILED", self._last_cycle_error)
             finally:
@@ -565,7 +571,8 @@ class TradingEngine:
         feed_required = bool(self.ctx and self.ctx.prepared and (self.ctx.positions or self.ctx.pending or self.ctx.open_captured))
         required_symbols = [inst.tradingsymbol for inst in self._poll_set()] if feed_required else []
         feed_healthy = not self.feed.stale_symbols(required_symbols) if feed_required else True
-        trading_ready = bool(last is not None and loop_healthy and self._consecutive_cycle_failures < 3 and not self._health_entry_lock and not self._manual_entry_lock
+        trading_ready = bool(self.settings.TRADE_MODE == "PAPER" and not (self.ctx and self.ctx.skip_reason)
+                             and last is not None and loop_healthy and self._consecutive_cycle_failures < 3 and not self._health_entry_lock and not self._manual_entry_lock
                              and self._lease_owned
                              and feed_healthy and not (self.ctx and self.ctx.untracked_position)
                              and self._reconciliation_status in {"RECONCILED_FLAT", "RECONCILED_TRACKED"})
@@ -867,14 +874,18 @@ class TradingEngine:
         return (self._manual_entry_lock or self._health_entry_lock or
                 (ctx and (ctx.pending or ctx.positions or ctx.untracked_position)))
 
-    async def apply_strike_pool(self, config: StrikePoolConfig, publish=None) -> None:
+    async def apply_strike_pool(self, config: StrikePoolConfig, publish=None, lock_held: bool = False) -> None:
         """Atomically apply a new CE/PE pool while the engine is running.
 
         The session-open baseline and entry guard are retained. Condition counters are
         intentionally reset for the new configuration; existing/pending positions keep
         their original InstrumentInfo and continue to be polled/managed.
         """
-        async with self._lock:
+        async with (nullcontext() if lock_held else self._lock):
+            config = copy.deepcopy(config)
+            config.strategy_version = "paired_v1"
+            if self.settings.TRADE_MODE != "PAPER":
+                raise ValueError("Strategy changes require paper mode pending client approval")
             errors, _ = config.validate(int(self.get_params().get("strike_step", 50)))
             if errors:
                 raise ValueError("Invalid strike pool: " + "; ".join(errors))
@@ -887,6 +898,9 @@ class TradingEngine:
             if not ctx or not ctx.prepared or not ctx.open_captured or not self.selector:
                 if publish:
                     await publish()
+                if ctx and ctx.skip_reason and ctx.skip_reason.startswith("Strike pool invalid:"):
+                    ctx.skip_reason = None
+                    self.selector = None
                 return
             if ctx.window_reference is None:
                 raise RuntimeError("Cannot apply live strike changes: captured market-open baseline is missing")
@@ -1047,14 +1061,16 @@ class TradingEngine:
                 sess.add(row)
                 await sess.commit()
             ctx.window_reference = row.reference
+            self.state["window_reference"] = float(row.reference)
             ctx.saved_aborts = {side for side, aborted in ((InstrumentSide.CE, row.ce_aborted),
                                                           (InstrumentSide.PE, row.pe_aborted)) if aborted}
         self._advance(BotState.CAPTURING_OPEN)
         ctx.params = dict(self.get_params())                 # frozen for the session
         pool = copy.deepcopy(self.get_pool())
+        pool.strategy_version = "paired_v1"
         ctx.params.update(trigger_window_start=self.arbiter.window_start, trigger_window_end=self.arbiter.window_end)
         try:
-            if pool.strategy_version == "paired_v1" and self.settings.TRADE_MODE != "PAPER":
+            if self.settings.TRADE_MODE != "PAPER":
                 raise ValueError("Paired strategy requires paper mode pending approval")
             selector_type = PairedSelector if pool.strategy_version == "paired_v1" else MultiStrikeSelector
             self.selector = selector_type(pool, self.arbiter, self.guard,
@@ -1067,7 +1083,8 @@ class TradingEngine:
         try:
             slots = self.selector.start_session(ctx.window_reference, ctx.instruments, now.date())
         except ValueError as exc:
-            ctx.skip_reason = str(exc)
+            ctx.skip_reason = f"Strike pool invalid: {exc}"
+            self.selector = None
             self.log("WARNING", "STRATEGY", "POOL_INVALID", ctx.skip_reason)
             return
         if isinstance(self.selector, PairedSelector):
@@ -1081,6 +1098,7 @@ class TradingEngine:
                 ctx.slot_insts[s.symbol] = ctx.by_symbol[s.symbol]
             else:
                 self.log("WARNING", "STRATEGY", "STRIKE_UNAVAILABLE", f"{s.side.value} {s.strike} has no listed contract; it will not trade.")
+        await self._reconcile_stream(self._poll_set())
         if not self.guard.can_enter(now).allowed:            # restart after a trade in current window: stay sealed
             self.selector.restore_after_restart(
                 self.guard.trades_today,
@@ -1122,10 +1140,18 @@ class TradingEngine:
     async def _evaluate(self, now: datetime, quotes: Dict[str, Quote]) -> None:
         ctx, sel = self.ctx, self.selector
         spot_q = quotes.get(ctx.spot.tradingsymbol) if ctx.spot else None
+        if self.settings.TRADE_MODE != "PAPER" or not isinstance(sel, PairedSelector):
+            self._message = "Entry disabled: paired strategy requires paper mode and valid configuration"
+            return
         if isinstance(sel, PairedSelector):
             if self.settings.TRADE_MODE != "PAPER":
                 return
             signal = sel.evaluate_batch(spot_q, quotes, now, self.settings.system.stale_feed_timeout_seconds)
+            if not signal and sel.decision_reason != sel.last_logged_decision:
+                sel.last_logged_decision = sel.decision_reason
+                self.log("INFO", "STRATEGY", "PAIRED_WAITING",
+                         f"paired_v1 window={self.arbiter.window_start}-{self.arbiter.window_end} "
+                         f"reference={sel.window_reference} direction={sel.direction().value}: {sel.decision_reason}")
             if signal:
                 slot = ctx.slot_insts[signal.symbol]
                 async with self.session_factory() as session:
@@ -1134,7 +1160,28 @@ class TradingEngine:
                                        trigger_ltp=signal.trigger_price, side="BUY", is_winning_signal=True,
                                        arbitration_note=f"paired_v1 average={sel.configured_average(signal.symbol)} "
                                                         f"strike={slot.strike} window={self.arbiter.window_start}"))
-                    await session.commit()
+                    try:
+                        await session.flush()
+                    except Exception as exc:
+                        try:
+                            await session.rollback()
+                        except Exception:
+                            self._manual_entry_lock = True
+                            self.log("CRITICAL", "EXECUTION", "SIGNAL_ROLLBACK_UNKNOWN", "Signal persistence failed and rollback could not be confirmed; entries locked.")
+                            return
+                        sel.on_entry_rejected(signal.symbol)
+                        self.log("ERROR", "EXECUTION", "SIGNAL_PERSIST_FAILED", f"Signal was not submitted; setup reset ({type(exc).__name__}).")
+                        return
+                    try:
+                        await session.commit()
+                    except Exception:
+                        try:
+                            await session.rollback()
+                        except Exception:
+                            logger.exception("Signal transaction rollback failed")
+                        self._manual_entry_lock = True
+                        self.log("CRITICAL", "EXECUTION", "SIGNAL_COMMIT_UNKNOWN", "Signal commit outcome is uncertain; entries locked pending reconciliation.")
+                        return
                 self.log("INFO", "STRATEGY", "PAIRED_SIGNAL", signal.reason)
                 await self._enter(now, signal, ctx.slot_insts[signal.symbol], quotes[signal.symbol])
             return
@@ -1172,6 +1219,9 @@ class TradingEngine:
 
     async def _enter(self, now: datetime, signal: ExecutionSignal, inst: InstrumentInfo, q: Quote) -> None:
         ctx, params = self.ctx, self.ctx.params
+        claimed_signal = signal
+        pre_dispatch = None
+        dispatch_blocked_reason = None
         lots = int(params.get("lots", 1))
         qty = lots * inst.lot_size
         r = self.settings.risk
@@ -1185,6 +1235,76 @@ class TradingEngine:
             self.selector.on_entry_rejected(signal.symbol)
             self.log("WARNING", "RISK", "ENTRY_BLOCKED", f"{signal.symbol}: {reject.value}")
             return
+        if isinstance(self.selector, PairedSelector):
+            selector = self.selector
+            selected = selector._by_symbol[signal.symbol]
+            opposite_side = InstrumentSide.PE if selected.side == InstrumentSide.CE else InstrumentSide.CE
+            opposite = selector.pairs[selected.offset_points][opposite_side]
+            instruments = [ctx.spot, inst, ctx.slot_insts[opposite.symbol]]
+            try:
+                current = await self.broker.get_quotes(instruments)
+                observed_now = self.clock.now()
+                valid, reason = selector.validate_claim(signal, current.get(ctx.spot.tradingsymbol), current,
+                                                        observed_now, self.settings.system.stale_feed_timeout_seconds)
+            except Exception as exc:
+                valid, reason = False, f"Quote revalidation failed ({type(exc).__name__})"
+                current = {}
+            if valid and (self.selector is not selector or ctx.pending or ctx.positions or ctx.untracked_position or
+                          self.paused or self.killed or self._manual_entry_lock or self._health_entry_lock or
+                          self.settings.TRADE_MODE != "PAPER" or self.guard.state.value != "ENTRY_PENDING"):
+                valid, reason = False, "Entry state changed"
+            if valid and not await self.om._validate_lease():
+                valid, reason = False, "Engine lease is unavailable"
+            if valid and not self.arbiter.is_within_window(self.clock.now().strftime("%H:%M:%S")):
+                valid, reason = False, "Entry window ended"
+            if valid:
+                q = current[signal.symbol]
+                reject = check_pre_trade(
+                    PreTradeRiskConfig(r.max_bid_ask_spread_points, r.min_market_depth_quantity, r.max_order_value_inr,
+                                       r.max_lots_cap, r.max_daily_loss_inr),
+                    bid=q.bid, ask=q.ask, depth_qty=q.depth_qty, order_value=q.ltp * qty, lots=lots, day_pnl=day_pnl)
+                if reject:
+                    valid, reason = False, reject.value
+            if not valid:
+                selector.on_entry_rejected(signal.symbol)
+                self.log("WARNING", "STRATEGY", "SIGNAL_REVALIDATION_FAILED", f"{signal.symbol}: {reason}; setup reset")
+                return
+            async def pre_dispatch():
+                nonlocal dispatch_blocked_reason
+                try:
+                    latest = await self.broker.get_quotes(instruments)
+                    checked_at = self.clock.now()
+                    ok, reason = selector.validate_claim(claimed_signal, latest.get(ctx.spot.tradingsymbol), latest,
+                                                         checked_at, self.settings.system.stale_feed_timeout_seconds)
+                    if ok and (self.selector is not selector or ctx.pending or ctx.positions or ctx.untracked_position or
+                               self.paused or self.killed or self._manual_entry_lock or self._health_entry_lock or
+                               self.settings.TRADE_MODE != "PAPER" or self.guard.state.value != "ENTRY_PENDING"):
+                        ok, reason = False, "Entry state changed"
+                    if ok:
+                        fresh_quote = latest[claimed_signal.symbol]
+                        risk_reject = check_pre_trade(
+                            PreTradeRiskConfig(r.max_bid_ask_spread_points, r.min_market_depth_quantity,
+                                               r.max_order_value_inr, r.max_lots_cap, r.max_daily_loss_inr),
+                            bid=fresh_quote.bid, ask=fresh_quote.ask, depth_qty=fresh_quote.depth_qty,
+                            order_value=max(fresh_quote.ltp, q.ltp) * qty, lots=lots, day_pnl=day_pnl)
+                        if risk_reject:
+                            ok, reason = False, risk_reject.value
+                    if ok and not await self.om._validate_lease():
+                        ok, reason = False, "Engine lease is unavailable"
+                    final_now = self.clock.now()
+                    if ok:
+                        ok, reason = selector.validate_claim(claimed_signal, latest.get(ctx.spot.tradingsymbol), latest,
+                                                             final_now, self.settings.system.stale_feed_timeout_seconds)
+                    if ok and (final_now.date() != ctx.date or not self.arbiter.is_within_window(final_now.strftime("%H:%M:%S"))):
+                        ok, reason = False, "Entry window ended"
+                except Exception as exc:
+                    ok, reason = False, f"Dispatch validation failed ({type(exc).__name__})"
+                if not ok:
+                    dispatch_blocked_reason = reason
+                    self.log("WARNING", "STRATEGY", "SIGNAL_DISPATCH_BLOCKED", f"{claimed_signal.symbol}: {reason}")
+                    return reason
+                return None
+            signal = ExecutionSignal(signal.instrument_side, signal.symbol, q.ltp, signal.timestamp, signal.reason)
         # Risk checks and database calls can cross the cutoff while awaiting I/O.
         if not self.arbiter.is_within_window(self.clock.now().strftime("%H:%M:%S")):
             self.arbiter.seal_window()
@@ -1197,7 +1317,8 @@ class TradingEngine:
             placed = await self.om.execute_entry(
                 s, now.date().isoformat(), signal.symbol, qty, eo.order_type, signal.trigger_price,
                 eo.limit_buffer_points, params.get("exchange", "NFO"), max_entries=self.guard.max_trades_per_day, tick=inst.tick_size,
-                window_start=self.arbiter.window_start, window_end=self.arbiter.window_end)
+                window_start=self.arbiter.window_start, window_end=self.arbiter.window_end,
+                pre_dispatch=pre_dispatch)
         if placed is None:
             if self._manual_entry_lock:
                 self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="Entry submission outcome unknown")
@@ -1209,6 +1330,10 @@ class TradingEngine:
                 self.log("WARNING", "EXECUTION", "ENTRY_WINDOW_EXPIRED", f"{signal.symbol}: no further entry attempts after window end.")
                 return
             self.selector.on_entry_rejected(signal.symbol)
+            if dispatch_blocked_reason:
+                self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="Entry blocked before dispatch")
+                self.log("WARNING", "EXECUTION", "ENTRY_NOT_SUBMITTED", f"{signal.symbol}: {dispatch_blocked_reason}; setup reset.")
+                return
             self.fsm.transition_to(BotState.EVALUATING_TRIGGERS, reason="Entry order rejected")
             self.log("CRITICAL", "EXECUTION", "ENTRY_REJECTED", f"{signal.symbol}: broker rejected the entry; trade returned.")
             await self._notify(f"TradeBot: entry REJECTED for {signal.symbol}")
@@ -1779,6 +1904,18 @@ class TradingEngine:
             st["bias_rationale"] = f"Spot {sel.spot_ltp} vs window reference {sel.window_reference} ({diff:+} pts) -> {direction.value}"
             st["pool"] = sel.snapshot()
             st["pool"]["spot_open"] = st.get("spot_open")
+            if isinstance(sel, PairedSelector) and ctx:
+                for row in st["pool"]["ce"] + st["pool"]["pe"]:
+                    if not row["is_winner"]:
+                        continue
+                    if any(pos.symbol == row["symbol"] for pos in ctx.positions.values()):
+                        row["execution_status"] = "Filled - position open"
+                    elif ctx.pending and ctx.pending.instrument.tradingsymbol == row["symbol"]:
+                        row["execution_status"] = "Entry submitted - awaiting fill"
+                    elif self.guard.window_traded and self.guard.state.value == "IDLE":
+                        row["execution_status"] = "Window consumed - see orders"
+                    else:
+                        row["execution_status"] = "Signal selected"
         positions = list(ctx.positions.values()) if ctx else []
         position_payloads = []
         for pos in positions:

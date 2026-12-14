@@ -130,11 +130,17 @@ async def get_current_settings():
 @router.post("/update")
 async def update_settings(payload: SettingsUpdateRequest, persist_db: bool = True):
     from src.api.routes import strikes
+    from src.engine.registry import get_engine
+    from src.engine.trading_engine import TradingEngine
     async with strikes._update_lock:
+        engine = get_engine()
+        if isinstance(engine, TradingEngine):
+            async with engine._lock:
+                return await _update_settings(payload, persist_db, lock_held=True)
         return await _update_settings(payload, persist_db)
 
 
-async def _update_settings(payload, persist_db):
+async def _update_settings(payload, persist_db, lock_held=False):
     _validate(payload)
     proposed = dict(current_settings)
     proposed.update({
@@ -159,11 +165,10 @@ async def _update_settings(payload, persist_db):
     from src.storage.session import AsyncSessionLocal
     import json
 
-    if strikes.pool_config.strategy_version == "paired_v1":
-        from src.engine.registry import get_engine
-        engine = get_engine()
-        if engine and engine.pair_edits_blocked():
-            raise HTTPException(409, "Paired settings require a flat, reconciled engine")
+    from src.engine.registry import get_engine
+    engine = get_engine()
+    if engine and callable(getattr(engine, "pair_edits_blocked", None)) and engine.pair_edits_blocked():
+        raise HTTPException(409, "Settings require a flat, reconciled engine")
     pool_payload = strikes._to_dict(strikes.pool_config, storage=True)
     pool_payload["ce_default_average"] = proposed["reference_ce_avg"]
     pool_payload["pe_default_average"] = proposed["reference_pe_avg"]
@@ -177,10 +182,14 @@ async def _update_settings(payload, persist_db):
         or proposed["trigger_window_end"] != current_settings["trigger_window_end"]
     )
 
+    saved = False
+
     async def save_settings() -> None:
+        nonlocal saved
         if not persist_db:
             current_settings.update(proposed)
             strikes.sync_defaults_from_settings()
+            saved = True
             return
 
         async with AsyncSessionLocal() as session:
@@ -198,6 +207,7 @@ async def _update_settings(payload, persist_db):
             pool_row = await StrikePoolRepository.save(
                 session, json.dumps(pool_payload, separators=(",", ":")), commit=False)
             await session.commit()
+            saved = True
             proposed["version"] = ver.version_number
             proposed["strike_pool_version"] = pool_row.version
         current_settings.update(proposed)
@@ -218,23 +228,29 @@ async def _update_settings(payload, persist_db):
                 proposed["trigger_window_start"],
                 proposed["trigger_window_end"],
                 on_commit=save_settings,
+                **({"lock_held": True} if lock_held else {}),
             )
         else:
             await save_settings()
         if engine is not None:
             apply_fn = getattr(engine, "apply_live_params", None)
             if callable(apply_fn):
-                params_applied_today = await apply_fn(proposed)
+                params_applied_today = await apply_fn(proposed, **({"lock_held": True} if lock_held else {}))
             pool_fn = getattr(engine, "apply_strike_pool", None)
             if params_applied_today and callable(pool_fn):
-                await pool_fn(strikes.pool_config)
+                await pool_fn(strikes.pool_config, **({"lock_held": True} if lock_held else {}))
     except Exception as update_err:
         from src.engine.trading_engine import TriggerWindowUpdateRejected, TriggerWindowValidationError
+        if saved:
+            if engine is not None and hasattr(engine, "_manual_entry_lock"):
+                engine._manual_entry_lock = True
+            logger.exception("Settings saved but runtime application failed; entries locked")
+            raise HTTPException(status_code=500, detail="Settings were saved but runtime application failed; entries are locked pending reconciliation.") from update_err
         if isinstance(update_err, TriggerWindowValidationError):
             raise HTTPException(status_code=422, detail=str(update_err)) from update_err
         if isinstance(update_err, TriggerWindowUpdateRejected):
             raise HTTPException(status_code=409, detail=str(update_err)) from update_err
-        logger.exception("Settings transaction failed; in-memory configuration was not changed")
+        logger.exception("Settings transaction failed before settings were committed")
         raise HTTPException(
             status_code=500,
             detail="Settings could not be saved; previous settings remain active.",

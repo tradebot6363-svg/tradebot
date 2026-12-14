@@ -32,7 +32,7 @@ export const DecisionJournal: React.FC<DecisionJournalProps> = ({ logs }) => {
                 {evt.category}
               </span>
               <span className="text-slate-400 font-semibold shrink-0">[{evt.event_name}]</span>
-              <span className="text-slate-300 truncate">{evt.message}</span>
+              <span className="min-w-0 break-words text-slate-300">{evt.message}</span>
             </div>
           ))
         ) : (

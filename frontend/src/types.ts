@@ -18,6 +18,11 @@ export interface PoolRow {
   dual_confirmed: boolean;
   status: string;
   is_winner: boolean;
+  candidate_above_open?: boolean | null;
+  crossed_average?: boolean | null;
+  quote_fresh?: boolean;
+  observed_at?: string;
+  execution_status?: string;
 }
 
 export interface PoolSnapshot {

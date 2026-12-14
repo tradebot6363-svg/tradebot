@@ -51,7 +51,7 @@ class _MultiExchangeFakeData(IBrokerAdapter):
             )
         ]
         self.nfo_insts: List[InstrumentInfo] = []
-        for strike in (24750, 24900, 24950, 25050, 25100, 25250):
+        for strike in (24750, 24900, 24950, 25000, 25050, 25100, 25250):
             for typ in ("CE", "PE"):
                 self.nfo_insts.append(
                     InstrumentInfo(
@@ -134,7 +134,7 @@ class _MultiExchangeFakeData(IBrokerAdapter):
                 ltp = self.opt.get(inst.tradingsymbol, D("110"))
                 op = self.opt_open.get(inst.tradingsymbol, D("110"))
                 out[inst.tradingsymbol] = Quote(
-                    symbol=inst.tradingsymbol, ltp=ltp, open=op, bid=ltp - D("0.5"), ask=ltp + D("0.5"), depth_qty=5000
+                    symbol=inst.tradingsymbol, ltp=ltp, open=op, bid=ltp - D("0.5"), ask=ltp + D("0.5"), depth_qty=5000, observed_at=getattr(self, "observed_at", None)
                 )
         return out
 
@@ -217,7 +217,10 @@ def test_live_exchange_and_underlying_switch_reloads_without_restart(tmp_path):
             "trigger_window_start": "09:15",
             "trigger_window_end": "11:30",
         }
-        pool = StrikePoolConfig.default(ce_avg=D("100"), pe_avg=D("95"))
+        pool = StrikePoolConfig(
+            ce_slots=[StrikeSlot(InstrumentSide.CE, offset, D("100")) for offset in (0, 50, -50)],
+            pe_slots=[StrikeSlot(InstrumentSide.PE, offset, D("100")) for offset in (0, 50, -50)],
+            strategy_version="paired_v1")
         notifier = type("N", (), {"send_message": lambda self, text: asyncio.sleep(0)})()
 
         engine = TradingEngine(
@@ -243,8 +246,9 @@ def test_live_exchange_and_underlying_switch_reloads_without_restart(tmp_path):
             await engine.initialize()
             await at(9, 0)
             await at(9, 15, 0)
-            # Started on NSE: market open is captured, but zero NFO options resolved
-            assert engine.ctx.open_captured is True, (engine.fsm.current_state, engine.ctx.prepared, engine.ctx.skip_reason, logs)
+            # No paired NFO contracts are available on NSE, so entry must remain blocked.
+            assert engine.ctx.open_captured is False
+            assert "Missing required paired contracts" in engine.ctx.skip_reason
             assert engine.ctx.slot_insts == {}
 
             # Operator fixes Exchange NSE -> NFO live without restarting the engine
@@ -252,13 +256,14 @@ def test_live_exchange_and_underlying_switch_reloads_without_restart(tmp_path):
             applied = await engine.apply_live_params(dict(params))
             assert applied is True
             await engine.apply_strike_pool(pool)
+            await at(9, 15, 1)
             assert sorted(engine.ctx.slot_insts) == [
-                "NIFTY24750PE",
-                "NIFTY24900PE",
+                "NIFTY24950CE",
                 "NIFTY24950PE",
+                "NIFTY25000CE",
+                "NIFTY25000PE",
                 "NIFTY25050CE",
-                "NIFTY25100CE",
-                "NIFTY25250CE",
+                "NIFTY25050PE",
             ]
             assert any(sym == "NIFTY24950PE" for sym in data.reconciled_batches[-1])
 
@@ -266,10 +271,9 @@ def test_live_exchange_and_underlying_switch_reloads_without_restart(tmp_path):
             params["underlying"] = "BANKNIFTY"
             params["strike_step"] = 100
             pool = StrikePoolConfig(
-                ce_slots=[StrikeSlot(InstrumentSide.CE, 100), StrikeSlot(InstrumentSide.CE, 200)],
-                pe_slots=[StrikeSlot(InstrumentSide.PE, -100), StrikeSlot(InstrumentSide.PE, -200)],
-                ce_default_average=D("100"),
-                pe_default_average=D("95"),
+                ce_slots=[StrikeSlot(InstrumentSide.CE, offset, D("100")) for offset in (0, 100, -100)],
+                pe_slots=[StrikeSlot(InstrumentSide.PE, offset, D("100")) for offset in (0, 100, -100)],
+                strategy_version="paired_v1",
             )
             applied_bn = await engine.apply_live_params(dict(params))
             assert applied_bn is True
@@ -281,10 +285,12 @@ def test_live_exchange_and_underlying_switch_reloads_without_restart(tmp_path):
             assert engine.ctx.spot_open == D("51000")
             assert engine.fsm.current_state == BotState.EVALUATING_TRIGGERS
             assert sorted(engine.ctx.slot_insts) == [
-                "BANKNIFTY50800PE",
+                "BANKNIFTY50900CE",
                 "BANKNIFTY50900PE",
+                "BANKNIFTY51000CE",
+                "BANKNIFTY51000PE",
                 "BANKNIFTY51100CE",
-                "BANKNIFTY51200CE",
+                "BANKNIFTY51100PE",
             ]
         finally:
             await test_engine.dispose()
@@ -308,12 +314,12 @@ def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp
         for inst in data.nfo_insts:
             if inst.name == "NIFTY":
                 if inst.instrument_type == "CE":
-                    data.opt_open[inst.tradingsymbol] = D("120")
-                    data.opt[inst.tradingsymbol] = D("90")
+                    data.opt_open[inst.tradingsymbol] = D("90")
+                    data.opt[inst.tradingsymbol] = D("60")
                 else:
-                    data.opt_open[inst.tradingsymbol] = D("80")
+                    data.opt_open[inst.tradingsymbol] = D("120")
                     data.opt[inst.tradingsymbol] = D("70")
-        data.opt["NIFTY25050CE"] = D("125")
+        data.opt["NIFTY25050CE"] = D("95")
 
         broker = PaperBrokerAdapter(global_settings.paper_engine, data_source=data)
         clock = SimulatedClock(datetime.combine(today, datetime.min.time()).replace(hour=8, minute=55, tzinfo=IST))
@@ -329,7 +335,10 @@ def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp
             "trigger_window_start": "09:15",
             "trigger_window_end": "09:17",
         }
-        pool = StrikePoolConfig.default(ce_avg=D("100"), pe_avg=D("95"))
+        pool = StrikePoolConfig(
+            ce_slots=[StrikeSlot(InstrumentSide.CE, offset, D("100")) for offset in (0, 50, -50)],
+            pe_slots=[StrikeSlot(InstrumentSide.PE, offset, D("100")) for offset in (0, 50, -50)],
+            strategy_version="paired_v1")
         notifier = type("N", (), {"send_message": lambda self, text: asyncio.sleep(0)})()
 
         engine = TradingEngine(
@@ -400,19 +409,19 @@ def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp
             assert engine.fsm.current_state == BotState.EVALUATING_TRIGGERS
 
             # Before 09:17: waits cleanly without entering
-            data.opt["NIFTY25050CE"] = D("127")
+            data.opt["NIFTY25050CE"] = D("95")
             await at(9, 16, 30)
             assert engine.ctx.position is None
 
             # Inside 09:17-11:30: 2 consecutive qualifying ticks trigger Trade #2
-            data.opt["NIFTY25050CE"] = D("127")
+            data.opt["NIFTY25050CE"] = D("95")
             data.spots["Nifty 50"] = D("25001")
             await at(9, 17, 0)
             data.spots["Nifty 50"] = D("25051")
-            data.opt["NIFTY25050CE"] = D("128")
             await at(9, 17, 1)
-            data.opt["NIFTY25050CE"] = D("129")
+            data.opt["NIFTY25050CE"] = D("128")
             await at(9, 17, 2)
+            data.opt["NIFTY25050CE"] = D("129")
             await at(9, 17, 3)
             assert engine.fsm.current_state == BotState.POSITION_ACTIVE, (
                 engine.fsm.current_state,

@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,7 +60,8 @@ class OrderExecutionManager:
     async def _submit(self, session: AsyncSession, key: str, trading_date: str, purpose: str, symbol: str,
                       side: BrokerOrderSide, qty: int, req: BrokerOrderRequest, order_type_label: str,
                       attempts: int, trigger_window_start: Optional[str] = None,
-                      trigger_window_end: Optional[str] = None) -> Optional[PlacedOrder]:
+                      trigger_window_end: Optional[str] = None,
+                      pre_dispatch: Optional[Callable[[], Awaitable[Optional[str]]]] = None) -> Optional[PlacedOrder]:
         if not await self._validate_lease():
             logger.critical("Broker submission blocked: engine lease/fencing token is no longer current")
             return None
@@ -78,6 +79,19 @@ class OrderExecutionManager:
                 await OrderRepository.update_order_status(session, db_order.id, "REJECTED", error_msg="Entry window ended before submission")
                 logger.warning("Entry submission suppressed because the trading window ended")
                 return None
+            if purpose == "ENTRY" and pre_dispatch is not None:
+                try:
+                    reason = await pre_dispatch()
+                except Exception as exc:
+                    reason = f"Dispatch validation failed: {type(exc).__name__}"
+                if reason:
+                    try:
+                        await OrderRepository.update_order_status(session, db_order.id, "REJECTED", error_msg=reason)
+                    except Exception:
+                        self._lock_on_ambiguity()
+                        raise
+                    logger.warning("Entry dispatch suppressed: %s", reason)
+                    return None
             try:
                 res = await self.broker.place_order(req)
             except Exception as exc:
@@ -115,7 +129,8 @@ class OrderExecutionManager:
                             order_type_str: str, trigger_ltp: Decimal, buffer_points: Decimal,
                             exchange: str, max_entries: Optional[int] = None,
                             tick: Decimal = Decimal("0.05"), window_start: Optional[str] = None,
-                            window_end: Optional[str] = None) -> Optional[PlacedOrder]:
+                            window_end: Optional[str] = None,
+                            pre_dispatch: Optional[Callable[[], Awaitable[Optional[str]]]] = None) -> Optional[PlacedOrder]:
         """
         Safety net behind EntryGuard: refuses when the DB already holds an active/filled
         entry order for the current trigger window (max 1 trade per window), or when an
@@ -140,7 +155,8 @@ class OrderExecutionManager:
                                  quantity=quantity, order_type=otype, price=price, tag="tradebot_entry")
         return await self._submit(session, f"{trading_date}_ENTRY_{seq}", trading_date, "ENTRY", symbol,
                                   BrokerOrderSide.BUY, quantity, req, order_type_str, self.max_retries,
-                                  trigger_window_start=window_start, trigger_window_end=window_end)
+                                  trigger_window_start=window_start, trigger_window_end=window_end,
+                                  pre_dispatch=pre_dispatch)
 
     # ------------------------------------------------------------------ exchange stop-loss
     async def place_exchange_stop_loss(self, session: AsyncSession, trading_date: str, entry_ref: int, symbol: str,

@@ -17,26 +17,26 @@ def later_window():
     return harness
 
 
-async def test_window_reference_and_abort_survive_restart_and_pool_edit():
+async def test_window_reference_survives_restart_and_pool_edit_without_legacy_abort():
     h = later_window()
     await h.engine.initialize()
     await h.at(9, 59, 59)
     assert h.engine.selector is None and h.state["spot_open"] == 25000
     await h.at(10, 0)
     assert h.state["window_reference"] == 25017
-    assert h.state["pool"]["ce"][0]["trigger_level"] == 25067
-    assert h.state["pool"]["ce"][0]["strike"] == 25050
+    assert h.state["pool"]["ce"][0]["trigger_level"] is None
+    assert h.state["pool"]["ce"][0]["strike"] == 25000
     h.data.spot = D("25300")
     await h.at(10, 0, 1)
-    assert h.state["pool"]["aborted_sides"] == ["CE"]
-    assert sum(log[2] == "SIDE_OVERSHOOT" for log in h.logs) == 1
+    assert h.state["pool"]["aborted_sides"] == []
+    assert not any(log[2] == "SIDE_OVERSHOOT" for log in h.logs)
     await h.engine.apply_strike_pool(h.engine.get_pool())
     restarted = later_window()
     restarted.data.spot = D("25069")
     await restarted.engine.initialize()
     await restarted.at(10, 2)
     pool = restarted.state["pool"]
-    assert pool["window_reference"] == 25017 and pool["aborted_sides"] == ["CE"]
+    assert pool["window_reference"] == 25017 and pool["aborted_sides"] == []
     assert not pool["ce"][0]["level_eligible"]
     assert await restarted.engine.update_trigger_window("10:05", "10:10")
     await restarted.at(10, 5)

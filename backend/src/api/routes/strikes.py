@@ -48,9 +48,13 @@ class StrikePoolIn(BaseModel):
 
 
 def _default_config() -> StrikePoolConfig:
-    return StrikePoolConfig.default(
-        ce_avg=Decimal(str(current_settings.get("reference_ce_avg", 100))),
-        pe_avg=Decimal(str(current_settings.get("reference_pe_avg", 95))),
+    step = int(current_settings.get("strike_step", 50))
+    return StrikePoolConfig(
+        ce_slots=[StrikeSlot(InstrumentSide.CE, offset) for offset in (step, 0, -step)],
+        pe_slots=[StrikeSlot(InstrumentSide.PE, offset) for offset in (step, 0, -step)],
+        ce_default_average=Decimal(str(current_settings.get("reference_ce_avg", 100))),
+        pe_default_average=Decimal(str(current_settings.get("reference_pe_avg", 95))),
+        strategy_version="paired_v1",
     )
 
 
@@ -116,7 +120,7 @@ async def load_pool() -> None:
             dual_confirmation=True, strategy_version=d.get("strategy_version", "legacy"))
         errors, _ = cfg.validate(int(current_settings.get("strike_step", 50)))
         if errors:
-            raise ValueError("; ".join(errors))
+            logger.warning("Saved strike pool requires correction: %s", "; ".join(errors))
         pool_config = cfg
         current_settings["reference_ce_avg"] = float(cfg.ce_default_average)
         current_settings["reference_pe_avg"] = float(cfg.pe_default_average)
@@ -125,8 +129,7 @@ async def load_pool() -> None:
             await save_pool()
     except Exception as exc:
         logger.error("Could not restore saved strike pool: %s", exc)
-        if raw.get("strategy_version", "legacy") != "legacy":
-            raise
+        raise
 
 
 def sync_defaults_from_settings() -> None:
@@ -141,7 +144,11 @@ def get_pool_config() -> StrikePoolConfig:
 
 @router.get("")
 async def get_strike_pool():
-    return {"pool": _to_dict(pool_config), "locked": False,
+    import copy
+    candidate = copy.deepcopy(pool_config)
+    candidate.strategy_version = "paired_v1"
+    errors, _ = candidate.validate(int(current_settings.get("strike_step", 50)))
+    return {"pool": _to_dict(pool_config), "configuration_errors": errors, "locked": False,
             "live_edit_mode": "IMMEDIATE",
             "engine_running": get_engine() is not None}
 
@@ -157,9 +164,7 @@ async def update_strike_pool(payload: StrikePoolIn):
 
 async def _update_pool(payload):
     global pool_config
-    if pool_config.strategy_version == "paired_v1" and "strategy_version" not in payload.model_fields_set:
-        raise HTTPException(409, "Explicit strategy version required when editing a paired pool")
-    if payload.strategy_version == "paired_v1" and global_settings.TRADE_MODE != "PAPER":
+    if global_settings.TRADE_MODE != "PAPER":
         raise HTTPException(409, "Paired strategy requires paper mode pending client approval")
     cfg = StrikePoolConfig(
         ce_slots=[StrikeSlot(InstrumentSide.CE, s.offset_points, s.average, s.enabled) for s in payload.ce],
@@ -169,7 +174,7 @@ async def _update_pool(payload):
         direction_deadband_points=payload.direction_deadband_points,
         opposite_action=OppositeAction(payload.opposite_action),
         confirm_ticks=payload.confirm_ticks,
-        dual_confirmation=payload.dual_confirmation, strategy_version=payload.strategy_version,
+        dual_confirmation=payload.dual_confirmation, strategy_version="paired_v1",
     )
     errors, warnings = cfg.validate(int(current_settings.get("strike_step", 50)))
     if errors:
@@ -201,6 +206,6 @@ async def _update_pool(payload):
     except OSError:
         logger.exception("SQL strike-pool update succeeded, but legacy JSON export failed")
     append_event_log("INFO", "SETTINGS", "STRIKE_POOL_UPDATED",
-                     f"Applied immediately | CE {[s.offset_points for s in cfg.ce_slots]} | PE {[s.offset_points for s in cfg.pe_slots]}")
+                     f"Paired paper settings applied | offsets {[s.offset_points for s in cfg.ce_slots]} | shared averages {[str(s.average) if s.average is not None else None for s in cfg.ce_slots]}")
     return {"status": "SUCCESS", "applied": "IMMEDIATE" if engine and engine.ctx and engine.ctx.open_captured else "CONFIG_ONLY",
             "warnings": warnings, "pool": _to_dict(cfg)}

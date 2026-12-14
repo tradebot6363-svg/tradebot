@@ -77,9 +77,14 @@ export const StrikePoolPanel: React.FC = () => {
       });
       if (!pool[side].some(x => x.enabled)) out.push(`Enable at least one ${side.toUpperCase()} slot.`);
     }
-    if (pool.strategy_version === 'paired_v1') {
-      if (!pool.ce.some(s => s.enabled && s.offset_points === 0)) out.push('Enable an ATM pair.');
-      if (pool.ce.some(s => s.enabled && !(Number(s.average) > 0))) out.push('Enter a positive shared average for each enabled pair.');
+    if (!pool.ce.some(s => s.enabled && s.offset_points === 0)) out.push('Enable an ATM pair.');
+    for (const side of ['ce', 'pe'] as SideKey[]) {
+      const other = side === 'ce' ? pool.pe : pool.ce;
+      for (const slot of pool[side].filter(s => s.enabled)) {
+        const match = other.find(s => s.enabled && s.offset_points === slot.offset_points);
+        if (!match || slot.average === null || !Number.isFinite(slot.average) || slot.average <= 0 || slot.average !== match.average)
+          out.push(`${side.toUpperCase()} offset ${slot.offset_points}: enable its matching pair and enter the same positive average on both sides.`);
+      }
     }
     if (!Number.isFinite(spotOpen) || spotOpen <= 0) out.push('Preview window reference must be greater than zero.');
     if (!Number.isFinite(pool.ce_default_average) || pool.ce_default_average <= 0) out.push('Default CE average must be greater than zero.');
@@ -96,7 +101,7 @@ export const StrikePoolPanel: React.FC = () => {
     setSaving(true);
     try {
       const body = {
-        strategy_version: pool.strategy_version ?? "legacy",
+        strategy_version: "paired_v1",
         ce: pool.ce.map(({ offset_points, average, enabled }) => ({ offset_points, average, enabled })),
         pe: pool.pe.map(({ offset_points, average, enabled }) => ({ offset_points, average, enabled })),
         ce_default_average: pool.ce_default_average, pe_default_average: pool.pe_default_average,
@@ -161,8 +166,8 @@ export const StrikePoolPanel: React.FC = () => {
                   </div>
                 </div>
                 <div>
-                  <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-500">Average premium <span className="font-normal normal-case tracking-normal">(optional)</span></label>
-                  <input type="number" min="0.01" step="0.05" value={slot.average ?? ''} placeholder={`Default: ${isCall ? pool.ce_default_average : pool.pe_default_average}`} onChange={e => patch(side, i, { average: e.target.value === '' ? null : Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-100" />
+                  <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-500">Shared pair average premium</label>
+                  <input type="number" min="0.01" step="0.05" value={slot.average ?? ''} placeholder="Required" onChange={e => patch(side, i, { average: e.target.value === '' ? null : Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-100" />
                 </div>
               </div>
             </div>
@@ -172,7 +177,7 @@ export const StrikePoolPanel: React.FC = () => {
           <div className="max-w-sm">
             <label className="mb-1.5 block text-xs font-semibold text-slate-600">Default {isCall ? 'CE' : 'PE'} average premium</label>
             <input type="number" min="0.01" step="0.05" value={isCall ? pool.ce_default_average : pool.pe_default_average} onChange={e => setPool({ ...pool, [isCall ? 'ce_default_average' : 'pe_default_average']: e.target.value === '' ? 0 : Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" />
-            <p className="mt-1 text-[11px] text-slate-400">Used whenever an individual strike average is left blank.</p>
+            <p className="mt-1 text-[11px] text-slate-400">Existing saved default; each enabled pair requires an explicit matching average.</p>
           </div>
         </div>
       </section>
@@ -196,11 +201,7 @@ export const StrikePoolPanel: React.FC = () => {
           <div className="flex flex-wrap items-center gap-3"><input id="strike-preview-open" type="number" min="0.01" value={spotOpen} onChange={e => setSpotOpen(Number(e.target.value))} className="h-10 w-full max-w-[180px] rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /><span className="text-[11px] text-slate-500">Preview only. The engine captures the actual window reference.</span></div>
         </div>
       </div>
-      <label className="block p-4">Entry strategy <select value={pool.strategy_version ?? 'legacy'} onChange={e => {
-        const version = e.target.value as Pool['strategy_version'];
-        const pairs = [step, 0, -step].map(offset_points => ({offset_points, enabled: true, average: null}));
-        setPool({...pool, strategy_version: version, ce: pairs, pe: pairs});
-      }}><option value="legacy">Legacy</option><option value="paired_v1">Paired premiums (provisional, paper only)</option></select></label>
+      {pool.strategy_version !== 'paired_v1' && <p className="m-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">Update the saved CE and PE slots to matching offsets, including ATM (0), and enter the same explicit average on both sides before trading.</p>}
       {pool.strategy_version === 'paired_v1' ? <div className="space-y-3 p-4">
         {pool.ce.map((s, i) => {
           const change = (delta: Partial<Slot>) => {
@@ -226,8 +227,9 @@ export const StrikePoolPanel: React.FC = () => {
           <div><label className="mb-1.5 block text-xs font-semibold text-slate-600">Direction dead-band (points)</label><input type="number" step="1" min="0" value={pool.direction_deadband_points} onChange={e => setPool({ ...pool, direction_deadband_points: Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /></div>
           <div><label className="mb-1.5 block text-xs font-semibold text-slate-600">Confirmation ticks</label><input type="number" min={1} max={10} value={pool.confirm_ticks} onChange={e => setPool({ ...pool, confirm_ticks: Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /></div>
         </div>
-        <p className="mt-3 text-[11px] text-slate-500">{pool.strategy_version === 'paired_v1' ? 'Candidate opens below the shared average and rises to it. The paired opposite premium must fall below its own open and the shared average.' : 'An entry requires the direction-aligned option above its configured average and at least one fresh opposite-side option below its average, for the selected number of consecutive ticks on both legs. The opposite-side option confirms only; it is never traded.'}</p>
+        <p className="mt-3 text-[11px] text-slate-500">The candidate opens below the shared average and rises to it. The matching opposite premium must fall below its own open and the shared average.</p>
         {errors.length > 0 && <ul className="mt-4 space-y-1 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">{errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
+        {errors.length === 0 && validationErrors.length > 0 && <ul className="mt-4 space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">{validationErrors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
         {msg && <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs font-medium text-emerald-700">{msg}</div>}
         <div className="mt-4 flex flex-col-reverse gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-[11px] text-slate-500">Changes are validated before being applied to the running engine.</p><button type="button" onClick={save} disabled={saving || validationErrors.length > 0} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 text-xs font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40"><Save className="h-4 w-4" /> {saving ? 'Applying changes…' : 'Apply live strike changes'}</button></div>
       </div>
