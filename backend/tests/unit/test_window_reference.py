@@ -57,6 +57,23 @@ async def test_unknown_stale_pre_window_or_future_quote_cannot_seed(offset_secon
     assert h.engine.selector is None
 
 
+async def test_opening_quote_observed_in_time_can_be_processed_after_deadline():
+    h = later_window()
+    await h.engine.initialize()
+    await h.at(9, 59, 59)
+    h.data.now = lambda: h.clock.now() - timedelta(seconds=2)
+    await h.at(10, 0, 4)
+    assert h.state["window_reference"] == 25017
+
+
+async def test_late_quote_cannot_seed_window():
+    h = later_window()
+    await h.engine.initialize()
+    await h.at(10, 0, 4)
+    assert h.engine.selector is None
+    assert any(log[2] == "WINDOW_REFERENCE_MISSED" for log in h.logs)
+
+
 @pytest.mark.parametrize("side", [InstrumentSide.CE, InstrumentSide.PE])
 def test_crossing_reversal_overshoot_and_opposite_side(side):
     sel = make(ce=(50, 150), pe=(-50, -150))

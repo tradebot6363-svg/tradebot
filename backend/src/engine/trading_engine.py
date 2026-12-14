@@ -980,13 +980,17 @@ class TradingEngine:
             if row is None:
                 if self.arbiter.window_start == self.settings.schedule.market_open_time:
                     reference = ctx.spot_open
+                elif (q and q.observed_at and start <= q.observed_at
+                      and (q.observed_at - start).total_seconds() <= self.settings.system.stale_feed_timeout_seconds):
+                    # Judge the observation time, not when the engine finished processing it.
+                    reference = q.ltp
                 elif (now - start).total_seconds() > self.settings.system.stale_feed_timeout_seconds:
                     ctx.skip_reason = "Missed opening quote for this trading window"
                     self._message = ctx.skip_reason
                     self.log("WARNING", "STRATEGY", "WINDOW_REFERENCE_MISSED", ctx.skip_reason)
                     return
                 else:
-                    reference = q.ltp if q and q.observed_at and q.observed_at >= start else None
+                    reference = None
                 if reference is None:
                     self._message = "Window reference unavailable: waiting for verified opening quote"
                     return
