@@ -11,7 +11,7 @@ const Flag: React.FC<{ ok: boolean }> = ({ ok }) => (
   <span className={ok ? 'text-emerald-400 font-bold' : 'text-slate-600'}>{ok ? 'YES' : 'no'}</span>
 );
 
-const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string }> = ({ title, rows, tone }) => (
+const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string; paired: boolean }> = ({ title, rows, tone, paired }) => (
   <div className={`bg-[#0c111c] rounded-2xl p-5 shadow-xl border ${rows.some(r => r.is_winner) ? 'border-emerald-500/60 ring-1 ring-emerald-500/30' : 'border-slate-800'}`}>
     <div className="flex items-center gap-2.5 border-b border-slate-800/80 pb-3 mb-3">
       <span className={`w-3 h-3 rounded-full ${tone}`}></span>
@@ -21,15 +21,15 @@ const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string }> = ({ titl
       <table className="w-full text-xs mono">
         <thead>
           <tr className="text-slate-500 text-left">
-            <th>Spot level</th><th>Eligible</th><th className="py-1 pr-2">Strike</th><th className="pr-2">Open</th><th className="pr-2">LTP</th>
-            <th className="pr-2">Avg</th><th className="pr-2">Open vs Avg</th><th className="pr-2">LTP vs Avg</th>
+            {!paired && <><th>Spot level</th><th>Eligible</th></>}<th className="py-1 pr-2">Strike</th><th className="pr-2">Open</th><th className="pr-2">LTP</th>
+            <th className="pr-2">Avg</th><th className="pr-2">{paired ? 'Open filter / opposite below open' : 'Open vs Avg'}</th><th className="pr-2">LTP vs Avg</th>
             <th className="pr-2">Ticks</th><th className="pr-2">Opposite ticks</th><th>Status</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((r, i) => (
             <tr key={i} className={`border-t border-slate-800/60 ${r.enabled ? 'text-slate-200' : 'text-slate-600'}`}>
-              <td>{r.trigger_level ?? '--'}</td><td><Flag ok={r.level_eligible} /></td>
+              {!paired && <><td>{r.trigger_level ?? '--'}</td><td><Flag ok={r.level_eligible} /></td></>}
               <td className="py-1.5 pr-2 font-bold">{r.strike ?? '--'}{r.offset_points >= 0 ? ' (+' : ' ('}{r.offset_points})</td>
               <td className="pr-2">{r.open?.toFixed(2) ?? '--'}</td>
               <td className="pr-2">{r.ltp?.toFixed(2) ?? '--'}</td>
@@ -61,12 +61,12 @@ export const ConditionMatrix: React.FC<Props> = ({ pool, message }) => {
         Window reference {pool.window_reference ?? '--'} | Spot {pool.spot_ltp ?? '--'} | Direction {pool.direction} | Trades {pool.trades_today}{pool.window_start && pool.window_end ? ` | Window ${pool.window_start}–${pool.window_end}` : ''} | Guard {pool.guard_state} | Aborted sides {pool.aborted_sides?.join(", ") || "none"}
       </div>
       <div className="text-xs text-slate-400">
-        Matrix: the direction-aligned option must be Open &gt; Avg and LTP &gt; Avg; an opposite-side option must be Open &lt; Avg and LTP &lt; Avg.
-        Both legs require consecutive confirming ticks.
+        {pool.strategy_version === 'paired_v1' ? 'Paired premiums: candidate opens below average and crosses up. Opposite trades below its open and average.' : <>Matrix: the direction-aligned option must be Open &gt; Avg and LTP &gt; Avg; an opposite-side option must be Open &lt; Avg and LTP &lt; Avg.
+        Both legs require consecutive confirming ticks.</>}
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <Side title="CALL (CE) strike pool" rows={pool.ce} tone="bg-emerald-400" />
-        <Side title="PUT (PE) strike pool" rows={pool.pe} tone="bg-rose-400" />
+        <Side paired={pool.strategy_version === 'paired_v1'} title="CALL (CE) strike pool" rows={pool.ce} tone="bg-emerald-400" />
+        <Side paired={pool.strategy_version === 'paired_v1'} title="PUT (PE) strike pool" rows={pool.pe} tone="bg-rose-400" />
       </div>
     </div>
   );

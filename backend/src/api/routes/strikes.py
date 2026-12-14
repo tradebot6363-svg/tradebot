@@ -5,13 +5,14 @@ Offsets are in index POINTS from the session open (e.g. open 25,000 + CE 250 -> 
 """
 from decimal import Decimal
 from typing import List, Literal, Optional
+import asyncio
 import json
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from config.settings import BASE_DIR
+from config.settings import BASE_DIR, global_settings
 from src.api.auth import verify_token_durable as verify_token
 from src.api.routes.monitor import state_cache, append_event_log
 from src.api.routes import settings as settings_routes
@@ -35,6 +36,7 @@ class SlotIn(BaseModel):
 
 
 class StrikePoolIn(BaseModel):
+    strategy_version: Literal["legacy", "paired_v1"] = "legacy"
     ce: List[SlotIn] = Field(..., min_length=1, max_length=20)
     pe: List[SlotIn] = Field(..., min_length=1, max_length=20)
     ce_default_average: Decimal = Field(..., gt=0)
@@ -56,12 +58,14 @@ POOL_FILE = BASE_DIR / "data" / "strike_pool.json"
 pool_config: StrikePoolConfig = _default_config()
 
 
-def _to_dict(cfg: StrikePoolConfig) -> dict:
+def _to_dict(cfg: StrikePoolConfig, *, storage: bool = False) -> dict:
+    encode = str if storage and cfg.strategy_version == "paired_v1" else float
     def slot(s: StrikeSlot) -> dict:
         return {"offset_points": s.offset_points,
-                "average": float(s.average) if s.average is not None else None,
+                "average": encode(s.average) if s.average is not None else None,
                 "enabled": s.enabled, "strike": s.strike, "symbol": s.symbol, "resolved": s.resolved}
     return {
+        "strategy_version": cfg.strategy_version,
         "ce": [slot(s) for s in cfg.ce_slots],
         "pe": [slot(s) for s in cfg.pe_slots],
         "ce_default_average": float(cfg.ce_default_average),
@@ -77,11 +81,11 @@ def _to_dict(cfg: StrikePoolConfig) -> dict:
 async def save_pool() -> int:
     """Persist pool to SQL first; JSON is retained only as a migration/export fallback."""
     POOL_FILE.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(_to_dict(pool_config), separators=(",", ":"))
+    payload = json.dumps(_to_dict(pool_config, storage=True), separators=(",", ":"))
     async with AsyncSessionLocal() as session:
         row = await StrikePoolRepository.save(session, payload)
     # Keep a human-readable recovery copy; SQL remains authoritative.
-    POOL_FILE.write_text(json.dumps(_to_dict(pool_config), indent=2), encoding="utf-8")
+    POOL_FILE.write_text(json.dumps(_to_dict(pool_config, storage=True), indent=2), encoding="utf-8")
     return row.version
 
 
@@ -109,7 +113,7 @@ async def load_pool() -> None:
             ce_default_average=Decimal(str(d["ce_default_average"])), pe_default_average=Decimal(str(d["pe_default_average"])),
             direction_deadband_points=Decimal(str(d["direction_deadband_points"])),
             opposite_action=OppositeAction(d["opposite_action"]), confirm_ticks=int(d["confirm_ticks"]),
-            dual_confirmation=True)
+            dual_confirmation=True, strategy_version=d.get("strategy_version", "legacy"))
         errors, _ = cfg.validate(int(current_settings.get("strike_step", 50)))
         if errors:
             raise ValueError("; ".join(errors))
@@ -121,6 +125,8 @@ async def load_pool() -> None:
             await save_pool()
     except Exception as exc:
         logger.error("Could not restore saved strike pool: %s", exc)
+        if raw.get("strategy_version", "legacy") != "legacy":
+            raise
 
 
 def sync_defaults_from_settings() -> None:
@@ -140,9 +146,21 @@ async def get_strike_pool():
             "engine_running": get_engine() is not None}
 
 
+_update_lock = asyncio.Lock()
+
+
 @router.post("")
 async def update_strike_pool(payload: StrikePoolIn):
+    async with _update_lock:
+        return await _update_pool(payload)
+
+
+async def _update_pool(payload):
     global pool_config
+    if pool_config.strategy_version == "paired_v1" and "strategy_version" not in payload.model_fields_set:
+        raise HTTPException(409, "Explicit strategy version required when editing a paired pool")
+    if payload.strategy_version == "paired_v1" and global_settings.TRADE_MODE != "PAPER":
+        raise HTTPException(409, "Paired strategy requires paper mode pending client approval")
     cfg = StrikePoolConfig(
         ce_slots=[StrikeSlot(InstrumentSide.CE, s.offset_points, s.average, s.enabled) for s in payload.ce],
         pe_slots=[StrikeSlot(InstrumentSide.PE, s.offset_points, s.average, s.enabled) for s in payload.pe],
@@ -151,46 +169,35 @@ async def update_strike_pool(payload: StrikePoolIn):
         direction_deadband_points=payload.direction_deadband_points,
         opposite_action=OppositeAction(payload.opposite_action),
         confirm_ticks=payload.confirm_ticks,
-        dual_confirmation=payload.dual_confirmation,
+        dual_confirmation=payload.dual_confirmation, strategy_version=payload.strategy_version,
     )
     errors, warnings = cfg.validate(int(current_settings.get("strike_step", 50)))
     if errors:
         raise HTTPException(status_code=422, detail=errors)
 
     engine = get_engine()
-    previous_config = pool_config
-    new_payload = json.dumps(_to_dict(cfg), separators=(",", ":"))
-    old_payload = json.dumps(_to_dict(previous_config), separators=(",", ":"))
-
-    # SQL is authoritative. Persist the candidate first; publish it to the running
-    # engine only after the durable write succeeds. If runtime application fails,
-    # compensate by writing the previous configuration back as a new version.
-    try:
-        async with AsyncSessionLocal() as session:
-            await StrikePoolRepository.save(session, new_payload)
-    except Exception as exc:
-        logger.exception("Strike-pool persistence failed; active configuration unchanged")
-        raise HTTPException(status_code=500, detail="Strike pool was not saved; previous configuration remains active.") from exc
-
-    try:
-        if engine is not None:
-            await engine.apply_strike_pool(cfg)
-    except Exception as exc:
+    async def publish():
+        global pool_config
         try:
             async with AsyncSessionLocal() as session:
-                await StrikePoolRepository.save(session, old_payload)
-        except Exception:
-            logger.exception("CRITICAL: could not compensate failed strike-pool update")
-            if engine is not None:
-                engine._manual_entry_lock = True
-        raise HTTPException(status_code=409, detail="Strike-pool update was not applied. Previous configuration restored where possible; verify engine health before resuming.") from exc
+                await StrikePoolRepository.save(session, json.dumps(_to_dict(cfg, storage=True), separators=(",", ":")))
+        except Exception as exc:
+            raise HTTPException(500, "Strike pool could not be persisted") from exc
+        pool_config = cfg
 
-    pool_config = cfg
+    try:
+        if engine is None:
+            await publish()
+        else:
+            await engine.apply_strike_pool(cfg, publish=publish)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
     current_settings["reference_ce_avg"] = float(cfg.ce_default_average)
     current_settings["reference_pe_avg"] = float(cfg.pe_default_average)
     try:
         POOL_FILE.parent.mkdir(parents=True, exist_ok=True)
-        POOL_FILE.write_text(json.dumps(_to_dict(cfg), indent=2), encoding="utf-8")
+        POOL_FILE.write_text(json.dumps(_to_dict(cfg, storage=True), indent=2), encoding="utf-8")
     except OSError:
         logger.exception("SQL strike-pool update succeeded, but legacy JSON export failed")
     append_event_log("INFO", "SETTINGS", "STRIKE_POOL_UPDATED",

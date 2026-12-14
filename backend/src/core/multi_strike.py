@@ -69,6 +69,8 @@ class StrikePoolConfig:
     dual_confirmation: bool = True
     opposite_confirmation_max_age_seconds: Decimal = Decimal("3.0")
 
+    strategy_version: str = "legacy"
+
     @staticmethod
     def default(ce_avg: Decimal = Decimal("100"), pe_avg: Decimal = Decimal("95")) -> "StrikePoolConfig":
         return StrikePoolConfig(
@@ -121,7 +123,7 @@ class StrikePoolConfig:
                     errors.append(f"{label} button {i}: duplicate offset {s.offset_points}")
                 seen.add(s.offset_points)
                 avg = s.average if s.average is not None else default_avg
-                if avg is None or avg <= 0:
+                if avg is None or not avg.is_finite() or avg <= 0:
                     errors.append(f"{label} button {i}: Average must be > 0 (set the slot average or the {label} default)")
                 if label == "CE" and s.offset_points < 0:
                     warnings.append(f"CE button {i}: offset {s.offset_points} is below the open (ITM) - spec describes upper-range CE strikes")
@@ -134,6 +136,16 @@ class StrikePoolConfig:
                 errors.append("Dual confirmation requires at least one enabled CE slot")
             if not any(s.enabled for s in self.pe_slots):
                 errors.append("Dual confirmation requires at least one enabled PE slot")
+        if self.strategy_version == "paired_v1":
+            warnings.clear()
+            ce, pe = ({s.offset_points: s.average for s in slots if s.enabled}
+                      for slots in (self.ce_slots, self.pe_slots))
+            if ce != pe or 0 not in ce or any(a is None for a in ce.values()):
+                errors.append("Enable matching CE/PE offsets including ATM with explicit shared positive averages")
+            if not self.dual_confirmation:
+                errors.append("Paired confirmation is required")
+        elif self.strategy_version != "legacy":
+            errors.append("Unknown strategy version")
         return errors, warnings
 
 

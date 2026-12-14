@@ -129,6 +129,12 @@ async def get_current_settings():
 
 @router.post("/update")
 async def update_settings(payload: SettingsUpdateRequest, persist_db: bool = True):
+    from src.api.routes import strikes
+    async with strikes._update_lock:
+        return await _update_settings(payload, persist_db)
+
+
+async def _update_settings(payload, persist_db):
     _validate(payload)
     proposed = dict(current_settings)
     proposed.update({
@@ -153,7 +159,12 @@ async def update_settings(payload: SettingsUpdateRequest, persist_db: bool = Tru
     from src.storage.session import AsyncSessionLocal
     import json
 
-    pool_payload = strikes._to_dict(strikes.pool_config)
+    if strikes.pool_config.strategy_version == "paired_v1":
+        from src.engine.registry import get_engine
+        engine = get_engine()
+        if engine and engine.pair_edits_blocked():
+            raise HTTPException(409, "Paired settings require a flat, reconciled engine")
+    pool_payload = strikes._to_dict(strikes.pool_config, storage=True)
     pool_payload["ce_default_average"] = proposed["reference_ce_avg"]
     pool_payload["pe_default_average"] = proposed["reference_pe_avg"]
     pool_payload["strike_step"] = proposed["strike_step"]

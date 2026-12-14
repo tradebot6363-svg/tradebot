@@ -31,8 +31,9 @@ from src.core.charges import round_trip_charges, partial_exit_charges
 from src.core.clock import IClock, IST
 from src.core.entry_guard import EntryGuard
 from src.core.conditions import InstrumentSide
-from src.storage.models import TradingWindowState
+from src.storage.models import Signal, TradingWindowState
 from src.core.fsm import BotLifecycleFSM, BotState
+from src.core.paired_strategy import PairedSelector
 from src.core.multi_strike import MultiStrikeSelector, StrikePoolConfig
 from src.core.race_arbiter import ExecutionSignal, RaceArbiter
 from src.core.risk import DynamicPositionRiskManager, PreTradeRiskConfig, check_pre_trade
@@ -861,7 +862,12 @@ class TradingEngine:
             await self._notify("TradeBot: broker position state unavailable. Trading disabled pending reconciliation.")
         ctx.adopt_expected = False
 
-    async def apply_strike_pool(self, config: StrikePoolConfig) -> None:
+    def pair_edits_blocked(self):
+        ctx = self.ctx
+        return (self._manual_entry_lock or self._health_entry_lock or
+                (ctx and (ctx.pending or ctx.positions or ctx.untracked_position)))
+
+    async def apply_strike_pool(self, config: StrikePoolConfig, publish=None) -> None:
         """Atomically apply a new CE/PE pool while the engine is running.
 
         The session-open baseline and entry guard are retained. Condition counters are
@@ -873,20 +879,29 @@ class TradingEngine:
             if errors:
                 raise ValueError("Invalid strike pool: " + "; ".join(errors))
             ctx = self.ctx
+            if "paired_v1" in (config.strategy_version, self.get_pool().strategy_version):
+                if config.strategy_version == "paired_v1" and self.settings.TRADE_MODE != "PAPER":
+                    raise ValueError("Paired strategy requires paper mode")
+                if self.pair_edits_blocked():
+                    raise ValueError("Resolve pending orders, positions and safety locks before editing the paired pool")
             if not ctx or not ctx.prepared or not ctx.open_captured or not self.selector:
+                if publish:
+                    await publish()
                 return
             if ctx.window_reference is None:
                 raise RuntimeError("Cannot apply live strike changes: captured market-open baseline is missing")
             # Build a replacement selector before mutating live state. If resolution fails,
             # the old selector and subscriptions remain untouched.
-            replacement = MultiStrikeSelector(
+            selector_type = PairedSelector if config.strategy_version == "paired_v1" else MultiStrikeSelector
+            replacement = selector_type(
                 copy.deepcopy(config), self.arbiter, self.guard,
                 underlying=ctx.params.get("underlying", "NIFTY"),
                 strike_step=int(ctx.params.get("strike_step", 50)),
             )
             previous_selector = self.selector
             slots = replacement.start_session(ctx.window_reference, ctx.instruments, ctx.date)
-            replacement.aborted_sides.update(previous_selector.aborted_sides)
+            if config.strategy_version == "legacy":
+                replacement.aborted_sides.update(ctx.saved_aborts)
             # Preserve the day's already-awarded execution token across a live edit.
             replacement.winner_symbol = previous_selector.winner_symbol
             new_instruments: Dict[str, InstrumentInfo] = {}
@@ -902,7 +917,15 @@ class TradingEngine:
             # contracts) and ask the adapter to reconcile it before swapping strategy state.
             desired_by_key = {(i.exchange, str(i.instrument_token)): i for i in ([ctx.spot] if ctx.spot else []) + list(new_instruments.values())}
             await self._reconcile_stream(desired_by_key.values())
+            if publish:
+                try:
+                    await publish()
+                except Exception:
+                    await self._reconcile_stream(self._poll_set())
+                    raise
             # No await between subscription success and publishing the new selector.
+            if isinstance(replacement, PairedSelector):
+                replacement.epoch_start = self.clock.now()
             self.selector = replacement
             ctx.slot_insts = new_instruments
             ctx.opened = set()
@@ -1031,15 +1054,26 @@ class TradingEngine:
         pool = copy.deepcopy(self.get_pool())
         ctx.params.update(trigger_window_start=self.arbiter.window_start, trigger_window_end=self.arbiter.window_end)
         try:
-            self.selector = MultiStrikeSelector(pool, self.arbiter, self.guard,
+            if pool.strategy_version == "paired_v1" and self.settings.TRADE_MODE != "PAPER":
+                raise ValueError("Paired strategy requires paper mode pending approval")
+            selector_type = PairedSelector if pool.strategy_version == "paired_v1" else MultiStrikeSelector
+            self.selector = selector_type(pool, self.arbiter, self.guard,
                                                 underlying=ctx.params.get("underlying", "NIFTY"),
                                                 strike_step=int(ctx.params.get("strike_step", 50)))
         except ValueError as exc:
             ctx.skip_reason = f"Strike pool invalid: {exc}"
             self.log("CRITICAL", "STRATEGY", "POOL_INVALID", ctx.skip_reason)
             return
-        slots = self.selector.start_session(ctx.window_reference, ctx.instruments, now.date())
-        self.selector.aborted_sides.update(ctx.saved_aborts)
+        try:
+            slots = self.selector.start_session(ctx.window_reference, ctx.instruments, now.date())
+        except ValueError as exc:
+            ctx.skip_reason = str(exc)
+            self.log("WARNING", "STRATEGY", "POOL_INVALID", ctx.skip_reason)
+            return
+        if isinstance(self.selector, PairedSelector):
+            self.selector.epoch_start = start
+        if pool.strategy_version == "legacy":
+            self.selector.aborted_sides.update(ctx.saved_aborts)
         for s in slots:
             if not s.enabled:
                 continue
@@ -1088,6 +1122,22 @@ class TradingEngine:
     async def _evaluate(self, now: datetime, quotes: Dict[str, Quote]) -> None:
         ctx, sel = self.ctx, self.selector
         spot_q = quotes.get(ctx.spot.tradingsymbol) if ctx.spot else None
+        if isinstance(sel, PairedSelector):
+            if self.settings.TRADE_MODE != "PAPER":
+                return
+            signal = sel.evaluate_batch(spot_q, quotes, now, self.settings.system.stale_feed_timeout_seconds)
+            if signal:
+                slot = ctx.slot_insts[signal.symbol]
+                async with self.session_factory() as session:
+                    session.add(Signal(trading_date=now.date().isoformat(), generated_at=now,
+                                       instrument=signal.instrument_side.value, trading_symbol=signal.symbol,
+                                       trigger_ltp=signal.trigger_price, side="BUY", is_winning_signal=True,
+                                       arbitration_note=f"paired_v1 average={sel.configured_average(signal.symbol)} "
+                                                        f"strike={slot.strike} window={self.arbiter.window_start}"))
+                    await session.commit()
+                self.log("INFO", "STRATEGY", "PAIRED_SIGNAL", signal.reason)
+                await self._enter(now, signal, ctx.slot_insts[signal.symbol], quotes[signal.symbol])
+            return
         if spot_q is None:
             sel.mark_feed_missing(list(ctx.slot_insts))
             self.log("WARNING", "FEED", "SPOT_QUOTE_MISSING", "Spot quote missing; strategy evaluation skipped for this cycle.")

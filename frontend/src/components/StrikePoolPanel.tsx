@@ -11,6 +11,7 @@ interface Slot {
   resolved?: boolean;
 }
 interface Pool {
+  strategy_version?: "legacy" | "paired_v1";
   ce: Slot[];
   pe: Slot[];
   ce_default_average: number;
@@ -76,6 +77,10 @@ export const StrikePoolPanel: React.FC = () => {
       });
       if (!pool[side].some(x => x.enabled)) out.push(`Enable at least one ${side.toUpperCase()} slot.`);
     }
+    if (pool.strategy_version === 'paired_v1') {
+      if (!pool.ce.some(s => s.enabled && s.offset_points === 0)) out.push('Enable an ATM pair.');
+      if (pool.ce.some(s => s.enabled && !(Number(s.average) > 0))) out.push('Enter a positive shared average for each enabled pair.');
+    }
     if (!Number.isFinite(spotOpen) || spotOpen <= 0) out.push('Preview window reference must be greater than zero.');
     if (!Number.isFinite(pool.ce_default_average) || pool.ce_default_average <= 0) out.push('Default CE average must be greater than zero.');
     if (!Number.isFinite(pool.pe_default_average) || pool.pe_default_average <= 0) out.push('Default PE average must be greater than zero.');
@@ -91,6 +96,7 @@ export const StrikePoolPanel: React.FC = () => {
     setSaving(true);
     try {
       const body = {
+        strategy_version: pool.strategy_version ?? "legacy",
         ce: pool.ce.map(({ offset_points, average, enabled }) => ({ offset_points, average, enabled })),
         pe: pool.pe.map(({ offset_points, average, enabled }) => ({ offset_points, average, enabled })),
         ce_default_average: pool.ce_default_average, pe_default_average: pool.pe_default_average,
@@ -190,14 +196,37 @@ export const StrikePoolPanel: React.FC = () => {
           <div className="flex flex-wrap items-center gap-3"><input id="strike-preview-open" type="number" min="0.01" value={spotOpen} onChange={e => setSpotOpen(Number(e.target.value))} className="h-10 w-full max-w-[180px] rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /><span className="text-[11px] text-slate-500">Preview only. The engine captures the actual window reference.</span></div>
         </div>
       </div>
-      <div className="grid grid-cols-1 gap-4 p-4 sm:p-5 xl:grid-cols-2">{renderSide('ce')}{renderSide('pe')}</div>
+      <label className="block p-4">Entry strategy <select value={pool.strategy_version ?? 'legacy'} onChange={e => {
+        const version = e.target.value as Pool['strategy_version'];
+        const pairs = [step, 0, -step].map(offset_points => ({offset_points, enabled: true, average: null}));
+        setPool({...pool, strategy_version: version, ce: pairs, pe: pairs});
+      }}><option value="legacy">Legacy</option><option value="paired_v1">Paired premiums (provisional, paper only)</option></select></label>
+      {pool.strategy_version === 'paired_v1' ? <div className="space-y-3 p-4">
+        {pool.ce.map((s, i) => {
+          const change = (delta: Partial<Slot>) => {
+            const pairs = pool.ce.map((slot, j) => i === j ? {...slot, ...delta} : slot);
+            setPool({...pool, ce: pairs, pe: pairs});
+          };
+          return <div key={i} className="flex flex-wrap items-center gap-3 rounded-xl border p-3">
+            <strong>{s.offset_points === 0 ? 'ATM ' : ''}{strikeOf(s.offset_points)} CE / PE</strong>
+            <label>Offset <input type="number" step={step} value={s.offset_points} onChange={e => change({offset_points: Number(e.target.value)})}/></label>
+            <label>Shared average <input type="number" step="0.01" min="0.01" value={s.average ?? ''} onChange={e => change({average: e.target.value ? Number(e.target.value) : null})}/></label>
+            <label><input type="checkbox" checked={s.enabled} onChange={e => change({enabled:e.target.checked})}/> Enabled</label>
+          </div>;
+        })}
+        <button disabled={pool.ce.length >= MAX_SLOTS_PER_SIDE} onClick={() => {
+          const offset_points = Math.max(...pool.ce.map(s => s.offset_points)) + step;
+          const pairs = [...pool.ce, {offset_points, enabled:true, average:null}];
+          setPool({...pool, ce:pairs, pe:pairs});
+        }}>Add pair</button>
+      </div> : <div className="grid grid-cols-1 gap-4 p-4 sm:p-5 xl:grid-cols-2">{renderSide('ce')}{renderSide('pe')}</div>}
       <div className="border-t border-slate-200 bg-white px-4 py-4 sm:px-5">
         <div className="mb-3"><h4 className="text-xs font-bold uppercase tracking-wide text-slate-700">Strategy behaviour</h4><p className="mt-0.5 text-[11px] text-slate-500">The directional matrix and dual confirmation are enforced.</p></div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div><label className="mb-1.5 block text-xs font-semibold text-slate-600">Direction dead-band (points)</label><input type="number" step="1" min="0" value={pool.direction_deadband_points} onChange={e => setPool({ ...pool, direction_deadband_points: Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /></div>
           <div><label className="mb-1.5 block text-xs font-semibold text-slate-600">Confirmation ticks</label><input type="number" min={1} max={10} value={pool.confirm_ticks} onChange={e => setPool({ ...pool, confirm_ticks: Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /></div>
         </div>
-        <p className="mt-3 text-[11px] text-slate-500">An entry requires the direction-aligned option above its configured average and at least one fresh opposite-side option below its average, for the selected number of consecutive ticks on both legs. The opposite-side option confirms only; it is never traded.</p>
+        <p className="mt-3 text-[11px] text-slate-500">{pool.strategy_version === 'paired_v1' ? 'Candidate opens below the shared average and rises to it. The paired opposite premium must fall below its own open and the shared average.' : 'An entry requires the direction-aligned option above its configured average and at least one fresh opposite-side option below its average, for the selected number of consecutive ticks on both legs. The opposite-side option confirms only; it is never traded.'}</p>
         {errors.length > 0 && <ul className="mt-4 space-y-1 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">{errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
         {msg && <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs font-medium text-emerald-700">{msg}</div>}
         <div className="mt-4 flex flex-col-reverse gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center sm:justify-between"><p className="text-[11px] text-slate-500">Changes are validated before being applied to the running engine.</p><button type="button" onClick={save} disabled={saving || validationErrors.length > 0} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 text-xs font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40"><Save className="h-4 w-4" /> {saving ? 'Applying changes…' : 'Apply live strike changes'}</button></div>
