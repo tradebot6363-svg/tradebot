@@ -522,7 +522,8 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                     symbol=matched.tradingsymbol,
                     ltp=ltp,
                     open=open_px,
-                    observed_at=quote_timestamp(row.get("last_updated") or row.get("timestamp") or row.get("last_traded_time")),
+                    observed_at=next((parsed for key in ("lstup_time", "last_updated", "timestamp", "last_traded_time")
+                                      if (parsed := quote_timestamp(row.get(key))) is not None), None),
                     bid=bid,
                     ask=ask,
                     depth_qty=depth_qty,

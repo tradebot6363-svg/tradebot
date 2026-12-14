@@ -106,6 +106,7 @@ def test_kotakneo_instruments_quotes_orders_and_positions(tmp_path, monkeypatch)
                         "exchange": "nse_cm",
                         "exchange_token": "Nifty 50",
                         "display_symbol": "Nifty 50",
+                        "lstup_time": "1757915078",
                         "ltp": "25020.50",
                         "ohlc": {"open": "25000.00", "high": "25050.00", "low": "24980.00", "close": "24990.00"},
                         "depth": {"buy": [], "sell": []},
@@ -219,6 +220,7 @@ def test_kotakneo_instruments_quotes_orders_and_positions(tmp_path, monkeypatch)
         quotes = await adapter.get_quotes([spot, insts[0]])
         assert quotes["Nifty 50"].ltp == Decimal("25020.50")
         assert quotes["Nifty 50"].open == Decimal("25000.00")
+        assert int(quotes["Nifty 50"].observed_at.timestamp()) == 1757915078
         assert quotes["NIFTY10DEC2625000CE"].bid == Decimal("125.00")
         assert quotes["NIFTY10DEC2625000CE"].ask == Decimal("125.75")
         assert quotes["NIFTY10DEC2625000CE"].depth_qty == 750
