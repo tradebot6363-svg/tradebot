@@ -74,6 +74,15 @@ async def test_late_quote_cannot_seed_window():
     assert any(log[2] == "WINDOW_REFERENCE_MISSED" for log in h.logs)
 
 
+async def test_missed_reference_reports_missing_broker_timestamp():
+    h = later_window()
+    h.data.now = lambda: None
+    await h.engine.initialize()
+    await h.at(10, 0, 4)
+    assert any(log[2] == "WINDOW_REFERENCE_MISSED" and "no usable broker timestamp" in log[3]
+               for log in h.logs)
+
+
 @pytest.mark.parametrize("side", [InstrumentSide.CE, InstrumentSide.PE])
 def test_crossing_reversal_overshoot_and_opposite_side(side):
     sel = make(ce=(50, 150), pe=(-50, -150))

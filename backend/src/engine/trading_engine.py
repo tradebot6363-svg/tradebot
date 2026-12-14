@@ -934,6 +934,17 @@ class TradingEngine:
         self._last_broker_latency_ms = round((monotonic_time.perf_counter() - broker_started) * 1000, 2)
         received = self.clock.now()
         timeout = self.settings.system.stale_feed_timeout_seconds
+        spot_quote = quotes.get(ctx.spot.tradingsymbol) if ctx.spot else None
+        if not spot_quote or spot_quote.ltp <= 0:
+            self._window_quote_diagnostic = "spot quote missing or invalid"
+        elif spot_quote.observed_at is None:
+            self._window_quote_diagnostic = "spot quote has no usable broker timestamp"
+        else:
+            age = (received - spot_quote.observed_at).total_seconds()
+            self._window_quote_diagnostic = (
+                f"spot quote observed_at={spot_quote.observed_at.isoformat()}, "
+                f"age={age:.3f}s, freshness_limit={timeout}s"
+            )
         quotes = {sym: q for sym, q in quotes.items() if q.ltp > 0 and
                   (q.observed_at is None or 0 <= (received - q.observed_at).total_seconds() <= timeout)}
         if ctx.spot and self.arbiter.window_start != self.settings.schedule.market_open_time:
@@ -987,7 +998,8 @@ class TradingEngine:
                 elif (now - start).total_seconds() > self.settings.system.stale_feed_timeout_seconds:
                     ctx.skip_reason = "Missed opening quote for this trading window"
                     self._message = ctx.skip_reason
-                    self.log("WARNING", "STRATEGY", "WINDOW_REFERENCE_MISSED", ctx.skip_reason)
+                    self.log("WARNING", "STRATEGY", "WINDOW_REFERENCE_MISSED",
+                             f"{ctx.skip_reason}; {getattr(self, '_window_quote_diagnostic', 'no quote diagnostics')}")
                     return
                 else:
                     reference = None
