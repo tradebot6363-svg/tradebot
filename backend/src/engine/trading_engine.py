@@ -945,6 +945,7 @@ class TradingEngine:
                 f"spot quote observed_at={spot_quote.observed_at.isoformat()}, "
                 f"age={age:.3f}s, freshness_limit={timeout}s"
             )
+        raw_quotes = quotes
         quotes = {sym: q for sym, q in quotes.items() if q.ltp > 0 and
                   (q.observed_at is None or 0 <= (received - q.observed_at).total_seconds() <= timeout)}
         if ctx.spot and self.arbiter.window_start != self.settings.schedule.market_open_time:
@@ -966,7 +967,20 @@ class TradingEngine:
         self.state["last_quote_poll_at"] = now.isoformat()
         if not healthy and ctx.positions and not ctx.stale_alerted:
             ctx.stale_alerted = True
-            self.log("CRITICAL", "FEED", "STALE_FEED", "No market data while a position is open. Exchange SL (if placed) is the only protection.")
+            details = []
+            for symbol in missing_symbols:
+                quote = raw_quotes.get(symbol)
+                if quote is None:
+                    reason = "missing"
+                elif quote.ltp <= 0:
+                    reason = "invalid price"
+                elif quote.observed_at is None:
+                    reason = "missing timestamp"
+                else:
+                    reason = f"timestamp age {(received - quote.observed_at).total_seconds():.1f}s"
+                details.append(f"{symbol} ({reason})")
+            mode = "Paper stop execution depends on fresh market data." if self.settings.TRADE_MODE.upper() == "PAPER" else "Check the broker protective stop."
+            self.log("CRITICAL", "FEED", "STALE_FEED", f"Missing or stale quotes while a position is open: {', '.join(details) or 'feed unhealthy'}. {mode}")
             await self._notify("TradeBot: market data STALE with an open position")
         if healthy:
             ctx.stale_alerted = False

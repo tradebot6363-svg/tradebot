@@ -139,6 +139,19 @@ async def run_to_entry(h: Harness):
     await h.at(9, 15, 3)       # both legs confirmed for 2 ticks -> entry
 
 
+async def test_stale_feed_warning_identifies_missing_symbol_in_paper_mode():
+    h = Harness(trading_day())
+    h.data.spot = D("25050")
+    await run_to_entry(h)
+    missing = "NIFTY24950PE"
+    del h.data.opt[missing]
+    await h.at(9, 15, 4)
+    warning = next(log[3] for log in reversed(h.logs) if log[2] == "STALE_FEED")
+    assert f"{missing} (missing)" in warning
+    assert "Paper stop execution depends on fresh market data" in warning
+    assert h.state["stale_symbols"] == [missing]
+
+
 async def test_full_day_target_exit_and_pnl():
     h = Harness(trading_day())
     h.data.spot = D("25050")                                   # above the 25,000 open -> bullish
