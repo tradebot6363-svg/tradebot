@@ -202,25 +202,7 @@ export const StrikePoolPanel: React.FC = () => {
         </div>
       </div>
       {pool.strategy_version !== 'paired_v1' && <p className="m-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">Update the saved CE and PE slots to matching offsets, including ATM (0), and enter the same explicit average on both sides before trading.</p>}
-      {pool.strategy_version === 'paired_v1' ? <div className="space-y-3 p-4">
-        {pool.ce.map((s, i) => {
-          const change = (delta: Partial<Slot>) => {
-            const pairs = pool.ce.map((slot, j) => i === j ? {...slot, ...delta} : slot);
-            setPool({...pool, ce: pairs, pe: pairs});
-          };
-          return <div key={i} className="flex flex-wrap items-center gap-3 rounded-xl border p-3">
-            <strong>{s.offset_points === 0 ? 'ATM ' : ''}{strikeOf(s.offset_points)} CE / PE</strong>
-            <label>Offset <input type="number" step={step} value={s.offset_points} onChange={e => change({offset_points: Number(e.target.value)})}/></label>
-            <label>Shared average <input type="number" step="0.01" min="0.01" value={s.average ?? ''} onChange={e => change({average: e.target.value ? Number(e.target.value) : null})}/></label>
-            <label><input type="checkbox" checked={s.enabled} onChange={e => change({enabled:e.target.checked})}/> Enabled</label>
-          </div>;
-        })}
-        <button disabled={pool.ce.length >= MAX_SLOTS_PER_SIDE} onClick={() => {
-          const offset_points = Math.max(...pool.ce.map(s => s.offset_points)) + step;
-          const pairs = [...pool.ce, {offset_points, enabled:true, average:null}];
-          setPool({...pool, ce:pairs, pe:pairs});
-        }}>Add pair</button>
-      </div> : <div className="grid grid-cols-1 gap-4 p-4 sm:p-5 xl:grid-cols-2">{renderSide('ce')}{renderSide('pe')}</div>}
+      <div className="grid grid-cols-1 gap-4 p-4 sm:p-5 xl:grid-cols-2">{renderSide('ce')}{renderSide('pe')}</div>
       <div className="border-t border-slate-200 bg-white px-4 py-4 sm:px-5">
         <div className="mb-3"><h4 className="text-xs font-bold uppercase tracking-wide text-slate-700">Strategy behaviour</h4><p className="mt-0.5 text-[11px] text-slate-500">The directional matrix and dual confirmation are enforced.</p></div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">

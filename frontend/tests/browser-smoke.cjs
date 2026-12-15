@@ -88,10 +88,12 @@ async function run() {
     await evaluate("[...document.querySelectorAll('button')].find(x => x.textContent.includes('Daily Parameters')).click()");
     await delay(1000);
     text = await evaluate('document.body.innerText');
-    assert.match(text, /Shared average/);
+    assert.match(text, /CALL OPTIONS/);
+    assert.match(text, /PUT OPTIONS/);
+    assert.match(text, /Shared pair average premium/i);
     assert.doesNotMatch(text, /Entry strategy/);
     const setAverage = value => evaluate(`(() => {
-      const input = [...document.querySelectorAll('label')].find(x => x.textContent.includes('Shared average')).querySelector('input');
+      const input = [...document.querySelectorAll('label')].find(x => x.textContent.includes('Shared pair average premium')).nextElementSibling;
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '${value}');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
