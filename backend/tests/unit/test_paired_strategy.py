@@ -321,6 +321,33 @@ async def test_settings_failure_after_save_locks_entries(clean_db, monkeypatch):
     assert h.engine._manual_entry_lock
 
 
+async def test_incompatible_legacy_pool_is_rejected_before_settings_commit(clean_db, monkeypatch):
+    from fastapi import HTTPException
+    from src.api.routes import settings, strikes
+    from src.engine import registry
+    from src.storage.repository import SettingsRepository
+    from src.storage.session import AsyncSessionLocal
+    from tests.unit.test_engine_e2e import Harness, trading_day
+
+    h = Harness(trading_day())
+    monkeypatch.setattr(registry, "engine", h.engine)
+    monkeypatch.setattr(strikes, "pool_config", StrikePoolConfig.default())
+    monkeypatch.setattr(settings, "current_settings", dict(settings.current_settings, strike_step=50))
+    monkeypatch.setattr(strikes, "current_settings", settings.current_settings)
+    previous = dict(settings.current_settings)
+    request = settings.SettingsUpdateRequest(reference_ce_avg=D("101"), reference_pe_avg=D("95"))
+
+    with pytest.raises(HTTPException) as exc:
+        await settings.update_settings(request)
+
+    assert exc.value.status_code == 422
+    assert "matching CE/PE offsets" in str(exc.value.detail)
+    assert settings.current_settings == previous
+    assert not h.engine._manual_entry_lock
+    async with AsyncSessionLocal() as session:
+        assert await SettingsRepository.get_latest_version(session) is None
+
+
 async def test_concurrent_settings_and_pool_updates_share_lock(clean_db, monkeypatch, tmp_path):
     import asyncio
     from src.api.routes import settings, strikes

@@ -4,6 +4,7 @@ Strategy / risk parameters. Values are validated, versioned in the DB, restored 
 snapshotted by the engine when the session starts at the open.
 """
 import logging
+import copy
 import re
 from datetime import datetime
 from decimal import Decimal
@@ -173,9 +174,16 @@ async def _update_settings(payload, persist_db, lock_held=False):
     pool_payload["ce_default_average"] = proposed["reference_ce_avg"]
     pool_payload["pe_default_average"] = proposed["reference_pe_avg"]
     pool_payload["strike_step"] = proposed["strike_step"]
-    pool_errors, _pool_warnings = strikes.pool_config.validate(int(proposed["strike_step"]))
+    # Existing saved pools may still be marked legacy. The running engine always
+    # applies paired rules, so validate those same rules before committing settings.
+    candidate_pool = copy.deepcopy(strikes.pool_config)
+    candidate_pool.strategy_version = "paired_v1"
+    pool_errors, _pool_warnings = candidate_pool.validate(int(proposed["strike_step"]))
     if pool_errors and persist_db:
-        raise HTTPException(status_code=422, detail={"strike_pool_invalid_for_new_step": pool_errors})
+        raise HTTPException(
+            status_code=422,
+            detail="Correct and apply the paired strike pool before saving settings: " + "; ".join(pool_errors),
+        )
 
     window_changed = (
         proposed["trigger_window_start"] != current_settings["trigger_window_start"]
