@@ -31,6 +31,15 @@ export const Header: React.FC<HeaderProps> = ({ state, isConnected, theme, onTog
   const tradingLockReason = health?.reconciliation === 'LEASE_LOST'
     ? 'LEASE LOST'
     : tradingLocked ? 'TRADING LOCKED' : 'TRADING READY';
+  const lockDetails = health ? [
+    health.manual_entry_lock && 'Manual entry lock active',
+    health.entry_lock && 'Entry lock active',
+    !health.running && 'Engine stopped',
+    !health.loop_healthy && 'Engine loop unhealthy',
+    health.lease_owned === false && 'Engine lease not owned',
+    health.feed_required && !health.feed_healthy && 'Required feed unhealthy',
+    health.reconciliation && `Reconciliation: ${health.reconciliation}`,
+  ].filter(Boolean).join(' · ') : 'Engine status unavailable';
 
   const handleTogglePause = async () => {
     const endpoint = isPaused ? '/api/control/resume' : '/api/control/pause';
@@ -118,7 +127,7 @@ export const Header: React.FC<HeaderProps> = ({ state, isConnected, theme, onTog
               <span>{tradeMode === 'LIVE' ? 'LIVE MODE' : 'PAPER MODE'}</span>
             </div>
 
-            <div className={`px-2.5 py-1 rounded-md border font-bold mono ${
+            <div title={tradingLocked ? lockDetails : undefined} className={`px-2.5 py-1 rounded-md border font-bold mono ${
               tradingLocked ? 'bg-rose-500/15 border-rose-500/30 text-rose-400' : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
             }`}>
               <span>{tradingLockReason}</span>

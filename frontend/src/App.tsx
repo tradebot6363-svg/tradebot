@@ -310,7 +310,7 @@ export function App() {
                         {l.category}
                       </span>
                       <span className="text-slate-400 font-bold shrink-0">[{l.event_name}]</span>
-                      <span className="text-slate-200">{l.message}</span>
+                      <span className="min-w-0 flex-1 basis-64 break-words text-slate-200">{l.message}</span>
                     </div>
                   ))
                 ) : (

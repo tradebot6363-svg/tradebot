@@ -11,6 +11,15 @@ const Flag: React.FC<{ ok: boolean }> = ({ ok }) => (
   <span className={ok ? 'text-emerald-400 font-bold' : 'text-slate-600'}>{ok ? 'YES' : 'no'}</span>
 );
 
+const quoteTime = (value: string | null | undefined) => {
+  if (!value) return '--';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '--';
+  return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(date);
+};
+
+const shortStatus = (status: string) => status.startsWith('Waiting for fresh quotes:') ? 'Waiting for fresh quotes' : status;
+
 const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string; paired: boolean }> = ({ title, rows, tone, paired }) => (
   <div className={`bg-[#0c111c] rounded-2xl p-5 shadow-xl border ${rows.some(r => r.is_winner) ? 'border-emerald-500/60 ring-1 ring-emerald-500/30' : 'border-slate-800'}`}>
     <div className="flex items-center gap-2.5 border-b border-slate-800/80 pb-3 mb-3">
@@ -18,13 +27,13 @@ const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string; paired: boo
       <h2 className="text-sm font-bold uppercase tracking-wider text-white">{title}</h2>
     </div>
     <div className="overflow-x-auto">
-      <table className="w-full text-xs mono">
+      <table className="w-full min-w-[850px] text-xs mono">
         <thead>
           <tr className="text-slate-500 text-left">
             {!paired && <><th>Spot level</th><th>Eligible</th></>}<th className="py-1 pr-2">Strike</th><th className="pr-2">Open</th><th className="pr-2">LTP</th>
-            <th className="pr-2">Avg</th><th className="pr-2">{paired ? 'Open filter / opposite below open' : 'Open vs Avg'}</th><th className="pr-2">LTP vs Avg</th>
-            {paired && <><th>Above open</th><th>Crossed</th><th>Quote time</th></>}
-            <th className="pr-2">Ticks</th><th className="pr-2">Opposite ticks</th><th>Status</th>
+            <th className="pr-2">Avg</th><th className="pr-3">{paired ? 'Open filter' : 'Open vs Avg'}</th><th className="pr-3">LTP vs Avg</th>
+            {paired && <><th className="pr-3">Above open</th><th className="pr-3">Crossed</th><th className="pr-3">Quote time (IST)</th></>}
+            <th className="pr-3">Ticks</th><th className="pr-3">Opposite ticks</th><th>Status</th>
           </tr>
         </thead>
         <tbody>
@@ -37,10 +46,10 @@ const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string; paired: boo
               <td className="pr-2">{r.average?.toFixed(2) ?? '--'}</td>
               <td className="pr-2"><Flag ok={r.cond1_open_vs_avg} /></td>
               <td className="pr-2"><Flag ok={r.cond2_ltp_vs_avg} /></td>
-              {paired && <><td>{r.candidate_above_open == null ? '--' : <Flag ok={r.candidate_above_open} />}</td><td>{r.crossed_average == null ? '--' : <Flag ok={r.crossed_average} />}</td><td>{r.quote_fresh ? r.observed_at : 'Waiting'}</td></>}
+              {paired && <><td className="pr-3">{r.candidate_above_open == null ? '--' : <Flag ok={r.candidate_above_open} />}</td><td className="pr-3">{r.crossed_average == null ? '--' : <Flag ok={r.crossed_average} />}</td><td className="whitespace-nowrap pr-3" title={r.observed_at ?? undefined}>{r.quote_fresh ? quoteTime(r.observed_at) : 'Waiting'}</td></>}
               <td className="pr-2">{r.confirmations}/{r.required_confirmations}</td>
               <td className="pr-2">{r.dual_confirmations}/{r.required_confirmations}{r.dual_confirmed ? ' ✓' : ''}</td>
-              <td className="flex items-center gap-1">{r.is_winner && <Award className="w-3.5 h-3.5 text-emerald-300" />}{r.execution_status ?? r.status}</td>
+              <td className="max-w-[200px] py-2" title={r.execution_status ?? r.status}><span className="inline-flex items-center gap-1">{r.is_winner && <Award className="w-3.5 h-3.5 text-emerald-300" />}{shortStatus(r.execution_status ?? r.status)}</span></td>
             </tr>
           ))}
         </tbody>

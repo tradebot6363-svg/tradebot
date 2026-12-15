@@ -10,14 +10,18 @@ interface ReportsViewProps {
 
 export const ReportsView: React.FC<ReportsViewProps> = ({ theme }) => {
   const [report, setReport] = useState<PerformanceReport | null>(null);
+  const [loadError, setLoadError] = useState(false);
 
   useEffect(() => {
     const fetchReport = async () => {
       try {
         const res = await apiFetch('/api/reports/summary');
-        if (res.ok) setReport(await res.json());
+        if (!res.ok) throw new Error(`Report request failed (${res.status})`);
+        setReport(await res.json());
+        setLoadError(false);
       } catch (e) {
         console.error(e);
+        setLoadError(true);
       }
     };
     fetchReport();
@@ -28,8 +32,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ theme }) => {
   const m = report?.metrics;
   const equityData = report?.equity_curve || [];
 
+  if (!report) return <div role={loadError ? 'alert' : 'status'} className="rounded-2xl border border-slate-800 bg-[#0c111c] p-5 text-sm text-slate-400">{loadError ? 'Unable to load performance report. Retrying automatically.' : 'Loading performance report…'}</div>;
+
   return (
     <div className="space-y-6">
+      {loadError && <div role="alert" className="rounded-lg border border-amber-500/30 p-3 text-sm text-amber-400">Unable to refresh the report. Displayed values may be out of date.</div>}
       
       {/* Metrics Row */}
       <div className="report-metrics-grid grid grid-cols-2 md:grid-cols-4 gap-4">

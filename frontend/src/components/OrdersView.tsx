@@ -59,7 +59,7 @@ export const OrdersView: React.FC = () => {
           <FileText className="w-4 h-4 text-blue-400" /> Orders Ledger
         </h2>
         <div className="orders-table overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full min-w-[900px] text-left text-xs">
             <thead className="bg-slate-900/80 text-slate-400 uppercase text-[10px] font-bold tracking-wider border-b border-slate-800">
               <tr>
                 <th className="p-3">Time (IST)</th>
@@ -75,6 +75,7 @@ export const OrdersView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60 font-mono">
+              {orders.length === 0 && <tr><td colSpan={10} className="p-4 text-slate-500">No orders to display.</td></tr>}
               {orders.map((o) => (
                 <tr key={o.order_id} className="hover:bg-slate-900/50 transition">
                   <td className="p-3 text-slate-400">{o.time}</td>
@@ -126,7 +127,7 @@ export const OrdersView: React.FC = () => {
           <Wallet className="w-4 h-4 text-emerald-400" /> Closed Positions & Realized P&L
         </h2>
         <div className="orders-table overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full min-w-[850px] text-left text-xs">
             <thead className="bg-slate-900/80 text-slate-400 uppercase text-[10px] font-bold tracking-wider border-b border-slate-800">
               <tr>
                 <th className="p-3">Date</th>
@@ -141,6 +142,7 @@ export const OrdersView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60 font-mono">
+              {closed.length === 0 && <tr><td colSpan={9} className="p-4 text-slate-500">No closed positions to display.</td></tr>}
               {closed.map((p, idx) => (
                 <tr key={idx} className="hover:bg-slate-900/50 transition">
                   <td className="p-3 text-slate-400">{p.date}</td>

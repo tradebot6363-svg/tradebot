@@ -20,19 +20,19 @@ export const DecisionJournal: React.FC<DecisionJournalProps> = ({ logs }) => {
           <Radio className="w-4 h-4 text-emerald-400 animate-pulse-subtle" />
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">Live Decision & Activity Journal</h3>
         </div>
-        <span className="text-[11px] text-slate-500">Auto-streaming sub-millisecond bot evaluations</span>
+        <span className="text-[11px] text-slate-500">Recent engine events</span>
       </div>
 
       <div className="space-y-2 max-h-56 overflow-y-auto custom-scrollbar font-mono text-xs">
         {logs && logs.length > 0 ? (
           logs.slice(0, 20).map((evt, idx) => (
-            <div key={idx} className="flex items-start gap-2.5 p-2 rounded bg-slate-950/40 border border-slate-800/60 hover:bg-slate-900/60 transition">
+            <div key={idx} className="journal-entry flex flex-wrap items-start gap-2.5 p-2 rounded bg-slate-950/40 border border-slate-800/60 hover:bg-slate-900/60 transition">
               <span className="text-slate-500 shrink-0 font-bold">{evt.timestamp}</span>
               <span className={`px-1.5 py-0.2 rounded text-[10px] font-bold shrink-0 ${getBadgeColor(evt.level)}`}>
                 {evt.category}
               </span>
               <span className="text-slate-400 font-semibold shrink-0">[{evt.event_name}]</span>
-              <span className="min-w-0 break-words text-slate-300">{evt.message}</span>
+              <span className="min-w-0 flex-1 basis-64 break-words text-slate-300">{evt.message}</span>
             </div>
           ))
         ) : (

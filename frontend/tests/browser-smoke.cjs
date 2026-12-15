@@ -78,6 +78,8 @@ async function run() {
     let text = await evaluate('document.body.innerText');
     assert.match(text, /Filled - position open/);
     assert.match(text, /Crossed/);
+    assert.match(text, /Quote time \(IST\)/);
+    assert.match(text, /10:00:02/);
     assert.match(text, /paired_v1 average=139 confirmations=2\/2/);
     assert.doesNotMatch(text, /Spot level/);
     await evaluate("[...document.querySelectorAll('button')].find(x => x.textContent.includes('Orders & Positions')).click()");

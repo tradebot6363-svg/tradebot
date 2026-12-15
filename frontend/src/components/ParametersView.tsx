@@ -110,7 +110,7 @@ export const ParametersView: React.FC = () => {
         </div>
         <div className="text-right">
           <span className="text-xs font-bold px-3 py-1 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center gap-1.5 mono">
-            <Unlock className="w-3.5 h-3.5" /> 24/7 ACTIVE (EDIT ANYTIME)
+            <Unlock className="w-3.5 h-3.5" /> SETTINGS ACTIVE (SAFETY CHECKS APPLY)
           </span>
           <div className="text-[11px] text-slate-500 mt-1">Current Active: Version {version}</div>
         </div>
@@ -247,7 +247,7 @@ export const ParametersView: React.FC = () => {
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
-            <span className="text-[11px] text-slate-500 mt-1 block">Cond 1 &amp; 2 threshold for CALL</span>
+            <span className="text-[11px] text-slate-500 mt-1 block">Saved default. Each enabled CE/PE pair requires its own matching explicit average below.</span>
           </div>
 
           <div>
@@ -260,7 +260,7 @@ export const ParametersView: React.FC = () => {
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
-            <span className="text-[11px] text-slate-500 mt-1 block">Cond 1 &amp; 2 threshold for PUT</span>
+            <span className="text-[11px] text-slate-500 mt-1 block">Saved default. Enter the same positive average for both sides of each enabled pair.</span>
           </div>
         </div>
 
