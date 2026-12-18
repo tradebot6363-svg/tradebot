@@ -105,6 +105,8 @@ Daily settings and paired pool updates pass backend validation and are synchroni
 
 The dashboard shows spot, direction, positions, pool rows and condition counts. For paired rows, Condition 1 and Condition 2 have different meanings for candidate and confirmation legs; the on-screen explanation states those meanings. Quote timestamps represent the available observation timestamp, displayed in IST. Status and winner information should be read together with actual order and position status.
 
+The engine health indicator reports `READY` when every enabled pair has usable current data, `PARTIAL` when at least one pair has usable data and another does not, `WAITING` when no pair is currently ready or the window/reference is pending, and `LOCKED` for global safety or execution locks. Reasons identify unavailable pair offsets or the global lock. The raw `feed_healthy` field still describes all subscribed symbols and can be false when pair-level readiness is partial. Readiness describes data and safety state, not a guaranteed entry signal or order fill.
+
 The decision journal records events and reasons such as waiting for a crossing, stale/inconsistent quotes, invalid pools, signal revalidation failure and window closure. Repeated state logging is limited; absence of an order must not be interpreted as a successful entry.
 
 Main source: `backend/src/api/routes/settings.py`, `strikes.py`, `monitor.py`, `frontend/src/components/ConditionMatrix.tsx`, `DecisionJournal.tsx`, `OrdersView.tsx`, `ReportsView.tsx`.

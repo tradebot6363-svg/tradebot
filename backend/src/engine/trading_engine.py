@@ -206,6 +206,7 @@ class TradingEngine:
         self._fencing_token: Optional[int] = None
         self._last_trade_cutoff_sec: Optional[int] = None
         self._uncertain_positions: set[int] = set()
+        self._latest_quotes: Dict[str, Quote] = {}
 
     def _lock_uncertain_fill(self, symbol: str, position_id: Optional[int] = None) -> None:
         self._manual_entry_lock = True
@@ -571,11 +572,44 @@ class TradingEngine:
         feed_required = bool(self.ctx and self.ctx.prepared and (self.ctx.positions or self.ctx.pending or self.ctx.open_captured))
         required_symbols = [inst.tradingsymbol for inst in self._poll_set()] if feed_required else []
         feed_healthy = not self.feed.stale_symbols(required_symbols) if feed_required else True
-        trading_ready = bool(self.settings.TRADE_MODE == "PAPER" and not (self.ctx and self.ctx.skip_reason)
-                             and last is not None and loop_healthy and self._consecutive_cycle_failures < 3 and not self._health_entry_lock and not self._manual_entry_lock
-                             and self._lease_owned
-                             and feed_healthy and not (self.ctx and self.ctx.untracked_position)
-                             and self._reconciliation_status in {"RECONCILED_FLAT", "RECONCILED_TRACKED"})
+        global_reasons = []
+        if self.settings.TRADE_MODE != "PAPER": global_reasons.append("Revised strategy requires paper mode")
+        if self.ctx and self.ctx.skip_reason: global_reasons.append(self.ctx.skip_reason)
+        if last is None or not loop_healthy or self._consecutive_cycle_failures >= 3: global_reasons.append("Engine loop is not healthy")
+        if self._health_entry_lock or self._manual_entry_lock: global_reasons.append("Entry safety lock active")
+        if not self._lease_owned: global_reasons.append("Engine lease is unavailable")
+        if self._reconciliation_status not in {"RECONCILED_FLAT", "RECONCILED_TRACKED"}: global_reasons.append(f"Reconciliation: {self._reconciliation_status}")
+        if self.ctx and self.ctx.untracked_position: global_reasons.append("Unreconciled position")
+        if self.paused: global_reasons.append("Bot is paused")
+        if self.killed or self._kill_switch_sealed: global_reasons.append("Kill switch active")
+        if self.ctx and (self.ctx.pending or self.ctx.positions): global_reasons.append("Order or position is active")
+        if self.guard.window_traded or self.arbiter.is_sealed: global_reasons.append("Window already traded or closed")
+        if self.ctx:
+            guard_decision = self.guard.can_enter(now)
+            if not guard_decision.allowed and guard_decision.reason not in global_reasons:
+                global_reasons.append(guard_decision.reason)
+        pair_ready, pair_problems = [], []
+        spot_healthy = True
+        if isinstance(self.selector, PairedSelector) and self.ctx and self.ctx.open_captured:
+            spot = self._latest_quotes.get(self.ctx.spot.tradingsymbol) if self.ctx.spot else None
+            spot_healthy, pair_ready, pair_problems = self.selector.pair_readiness(
+                spot, self._latest_quotes, now, self.settings.system.stale_feed_timeout_seconds)
+            if not spot_healthy: global_reasons.extend(pair_problems)
+        elif feed_required and not feed_healthy:
+            global_reasons.append("Required market data unavailable")
+        if global_reasons:
+            readiness = "LOCKED"
+            readiness_reasons = global_reasons
+        elif isinstance(self.selector, PairedSelector) and not self.arbiter.is_within_window(now.strftime("%H:%M:%S")):
+            readiness = "WAITING"
+            readiness_reasons = ["Outside the configured entry window"]
+        elif isinstance(self.selector, PairedSelector) and self.ctx and self.ctx.open_captured:
+            readiness = "READY" if pair_ready and not pair_problems else "PARTIAL" if pair_ready else "WAITING"
+            readiness_reasons = pair_problems if pair_problems else ["All configured pairs have usable quotes"]
+        else:
+            readiness = "WAITING"
+            readiness_reasons = ["Waiting for the window reference and paired quotes"]
+        trading_ready = readiness in {"READY", "PARTIAL"}
         return {
             "running": self._running, "loop_healthy": loop_healthy,
             "last_cycle_started_at": self._last_cycle_started_at.isoformat() if self._last_cycle_started_at else None,
@@ -593,6 +627,8 @@ class TradingEngine:
             "lease_owner_id": self._lease_owner_id,
             "fencing_token": self._fencing_token,
             "trading_ready": trading_ready,
+            "readiness": readiness, "readiness_reasons": readiness_reasons,
+            "ready_pair_offsets": pair_ready,
         }
 
     # =================================================================== main step
@@ -965,6 +1001,7 @@ class TradingEngine:
     async def _poll(self, now: datetime) -> Dict[str, Quote]:
         ctx = self.ctx
         if self.fsm.current_state == BotState.MONITORING_EOD and not ctx.positions:
+            self._latest_quotes = {}
             return {}
         broker_started = monotonic_time.perf_counter()
         quotes = await self.broker.get_quotes(self._poll_set())
@@ -989,6 +1026,7 @@ class TradingEngine:
             spot = quotes.get(ctx.spot.tradingsymbol)
             if spot and spot.observed_at is None:
                 quotes.pop(ctx.spot.tradingsymbol)
+        self._latest_quotes = quotes
         if quotes:
             for sym, q in quotes.items():
                 self.feed.on_tick_received(sym, q.ltp)

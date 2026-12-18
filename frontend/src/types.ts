@@ -103,6 +103,9 @@ export interface EngineHealth {
   feed_required: boolean;
   reconciliation: string;
   trading_ready: boolean;
+  readiness?: 'READY' | 'PARTIAL' | 'WAITING' | 'LOCKED';
+  readiness_reasons?: string[];
+  ready_pair_offsets?: number[];
   lease_owned?: boolean;
   lease_owner_id?: string | null;
   fencing_token?: number | null;

@@ -162,6 +162,54 @@ async def test_stale_feed_warning_identifies_missing_symbol_in_paper_mode():
     assert h.state["stale_symbols"] == [missing]
 
 
+async def test_health_reports_pair_readiness_without_weakening_global_locks():
+    h = Harness(trading_day())
+    h.set_chain(spot="25000")
+    await h.engine.initialize()
+    await h.at(9, 15)
+    await h.at(9, 15, 1)
+    engine = h.engine
+    engine._running = True
+    engine._lease_owned = True
+    engine._reconciliation_status = "RECONCILED_FLAT"
+    assert engine.health_snapshot()["readiness"] == "READY"
+
+    missing = "NIFTY25050PE"
+    engine._latest_quotes.pop(missing)
+    health = engine.health_snapshot()
+    assert health["readiness"] == "PARTIAL" and health["trading_ready"]
+    assert any("+50" in reason for reason in health["readiness_reasons"])
+
+    original_quotes = dict(engine._latest_quotes)
+    for slot in engine.selector.slots:
+        if slot.symbol:
+            engine._latest_quotes.pop(slot.symbol, None)
+    health = engine.health_snapshot()
+    assert health["readiness"] == "WAITING" and not health["trading_ready"]
+    engine._latest_quotes = original_quotes
+
+    engine._manual_entry_lock = True
+    health = engine.health_snapshot()
+    assert health["readiness"] == "LOCKED" and not health["trading_ready"]
+    assert "Entry safety lock active" in health["readiness_reasons"]
+    engine._manual_entry_lock = False
+    engine.killed = True
+    assert engine.health_snapshot()["readiness"] == "LOCKED"
+    engine.killed = False
+    engine.paused = True
+    assert engine.health_snapshot()["readiness"] == "LOCKED"
+    engine.paused = False
+    engine._lease_owned = False
+    assert engine.health_snapshot()["readiness"] == "LOCKED"
+    engine._lease_owned = True
+    engine._reconciliation_status = "MISMATCH"
+    assert engine.health_snapshot()["readiness"] == "LOCKED"
+    engine._reconciliation_status = "RECONCILED_FLAT"
+    engine._latest_quotes.pop(engine.ctx.spot.tradingsymbol)
+    health = engine.health_snapshot()
+    assert health["readiness"] == "LOCKED" and "Spot quote" in health["readiness_reasons"][0]
+
+
 async def test_waiting_decisions_are_logged_on_change_only():
     h = Harness(trading_day())
     h.data.spot = D("25050")

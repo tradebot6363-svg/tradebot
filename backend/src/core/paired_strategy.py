@@ -57,6 +57,48 @@ class PairedSelector(MultiStrikeSelector):
     def configured_average(self, symbol):
         return self._by_symbol[symbol].average
 
+    def pair_readiness(self, spot, quotes, now, timeout):
+        """Report data readiness only; this does not claim or evaluate a signal."""
+        limit = min(timeout, float(self.config.opposite_confirmation_max_age_seconds))
+
+        def fresh(q, max_age):
+            if (not q or not q.observed_at or not _positive_finite(q.ltp)
+                    or (q.open is not None and not _positive_finite(q.open))):
+                return False
+            try:
+                age = (now - q.observed_at).total_seconds()
+                return 0 <= age <= max_age and (self.epoch_start is None or q.observed_at >= self.epoch_start)
+            except (TypeError, ValueError, OverflowError):
+                return False
+
+        if not fresh(spot, timeout):
+            return False, [], ["Spot quote is missing, invalid or stale"]
+        ready, unavailable = [], []
+        for offset, pair in sorted(self.pairs.items()):
+            slots = list(pair.values())
+            reason = None
+            if len(slots) != 2 or any(not s.resolved or not s.symbol for s in slots):
+                reason = "contract unresolved"
+            elif any(not fresh(quotes.get(s.symbol), limit) for s in slots):
+                reason = "quote missing, invalid or stale"
+            else:
+                observed = [quotes[s.symbol].observed_at for s in slots]
+                if abs((observed[0] - observed[1]).total_seconds()) > limit:
+                    reason = "quote timestamp skew exceeds limit"
+                for s in slots:
+                    q = quotes[s.symbol]
+                    previous = self.last_seen.get(s.symbol)
+                    if previous and (q.observed_at < previous[0] or
+                                     (q.observed_at == previous[0] and q.ltp != previous[1])):
+                        reason = "inconsistent broker timestamp"
+                    if s.symbol not in self.opens and q.open is None:
+                        reason = "official open unavailable"
+            if reason:
+                unavailable.append(f"Offset {offset:+d}: {reason}")
+            else:
+                ready.append(offset)
+        return True, ready, unavailable
+
     def validate_claim(self, signal, spot, quotes, now, timeout):
         """Recheck a claimed setup without counting another observation."""
         if self.winner_symbol != signal.symbol or not self.arbiter.winner == signal:
