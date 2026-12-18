@@ -27,6 +27,7 @@ export interface PoolRow {
 
 export interface PoolSnapshot {
   strategy_version?: string;
+  expiry?: string | null;
   window_reference: number;
   aborted_sides: string[];
   spot_open: number | null;

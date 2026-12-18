@@ -27,21 +27,17 @@
 - Compare every relevant broker net position with every local OPEN position.
 - Any mismatch or broker API failure blocks entries; never infer flatness from an exception.
 
-## Strategy matrix source choice
-The implementation follows the explicit page 2 Decision Matrix Summary:
-- Bullish: CE `Open > Average` and `LTP > Average`; PE below/below confirms only.
-- Bearish: PE `Open > Average` and `LTP > Average`; CE below/below confirms only.
-Both the executed leg and the opposite-side confirmation require the configured consecutive-tick count.
+## Active PAPER strategy
+The paired selector uses the fixed window reference and deadband for direction. The candidate must have `Open < Average`, an observed crossing from below to `LTP >= Average`, and `LTP > Open`. The matching opposite contract must have `LTP < Open` and `LTP < Average`; its Open/Average ordering does not determine eligibility. Both legs require fresh distinct observations and the configured confirmation count, and conditions are revalidated before dispatch. Matching strike, expiry and explicit shared average are required. Legacy spot-level and overshoot gates do not apply to this selector. Paired behavior is PAPER-only while client decisions remain open.
 
 ## Live trigger-window changes
 Trigger-window edits are serialized with engine steps and saved before they become active. A changed
 window can affect the current IST session while the entry cutoff has not passed and no trade has
 occurred. A flat session that closed without an entry can resume when its window is extended; if the
-open was not captured yet, the engine still requires the broker's official open quote and never
+reference was not captured yet, the engine still requires a valid window-opening quote and never
 substitutes a later price. Updates are rejected without persistence while an order, tracked position,
-or untracked position is active. After the cutoff, or after a trade has consumed the daily entry
-token, the new window is for the next session. Other strategy parameters remain frozen for the
-current session, and existing kill, feed, reconciliation, and entry locks are not bypassed.
+or untracked position is active. The one-entry token applies to the configured window; the daily cap
+is a separate guard. Existing kill, feed, reconciliation, and entry locks are not bypassed.
 
 ## Restart recovery and broker reconciliation (fail-closed)
 

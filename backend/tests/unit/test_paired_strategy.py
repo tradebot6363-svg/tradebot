@@ -232,6 +232,76 @@ def test_reversal_requires_new_crossing_and_unresolved_pair_fails_closed():
         sel.start_session(D(25989), instruments=[])
 
 
+@pytest.mark.parametrize("fault", ["missing", "stale", "unresolved", "inconsistent", "open_missing"])
+def test_bad_pair_does_not_block_healthy_pair(fault):
+    sel = selector((0, 50), confirm_ticks=1)
+    bad = sel.config.pe_slots[0]
+    if fault == "unresolved":
+        bad.resolved = False
+    def observe(sec, candidate):
+        quotes = {s.symbol: Quote(s.symbol, D(candidate if s.side == Side.CE else 100),
+                                  open=D(120 if s.side == Side.CE else 150), observed_at=T(sec))
+                  for s in sel.slots}
+        if fault == "missing":
+            quotes.pop(bad.symbol)
+        elif fault == "stale":
+            quotes[bad.symbol].observed_at = T(sec - 4)
+        elif fault == "open_missing":
+            quotes[bad.symbol].open = None
+        elif fault == "inconsistent":
+            sel.last_seen[bad.symbol] = (T(sec), D(99))
+        return sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(sec)), quotes, T(sec), 3)
+    assert not observe(10, 138)
+    signal = observe(11, 139)
+    assert signal and signal.symbol == "NIFTY26050CE"
+    assert bad.symbol not in sel.legs
+
+
+def test_missing_spot_blocks_all_pairs_and_resets_crossings():
+    sel = selector((0, 50), confirm_ticks=1)
+    assert not poll(sel, 0, 26000, 138, 130, (120, 150))
+    assert not sel.evaluate_batch(None, {}, T(1), 3)
+    assert not poll(sel, 2, 26000, 139, 129, (120, 150))
+
+
+def test_pair_quote_skew_at_limit_and_stale_at_selection_and_dispatch():
+    sel = selector((0,), confirm_ticks=1)
+    def quotes(sec, candidate, other_time):
+        return {
+            "NIFTY26000CE": Quote("NIFTY26000CE", D(candidate), open=D(120), observed_at=T(sec)),
+            "NIFTY26000PE": Quote("NIFTY26000PE", D(100), open=D(150), observed_at=T(other_time)),
+        }
+    assert not sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(10)), quotes(10, 138, 7), T(10), 3)
+    signal = sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(11)), quotes(11, 139, 8), T(11), 3)
+    assert signal is not None
+    ok, _ = sel.validate_claim(signal, Quote("spot", D(26000), observed_at=T(11)), quotes(11, 139, 8), T(11), 3)
+    assert ok
+    ok, reason = sel.validate_claim(signal, Quote("spot", D(26000), observed_at=T(12)), quotes(12, 139, 8), T(12), 3)
+    assert not ok and "freshness" in reason
+    sel2 = selector((0,), confirm_ticks=1)
+    assert not sel2.evaluate_batch(Quote("spot", D(26000), observed_at=T(10)), quotes(10, 138, 6), T(10), 3)
+    assert not sel2.legs
+
+
+async def test_missing_instrument_blocks_only_its_pair_in_engine(clean_db):
+    from tests.unit.test_engine_e2e import Harness, trading_day
+    h = Harness(trading_day())
+    h.data.insts = [i for i in h.data.insts if i.tradingsymbol != "NIFTY25000PE"]
+    h.data.spot = D("25000")
+    h.set_chain()
+    await h.engine.initialize()
+    await h.at(9, 15)
+    assert isinstance(h.engine.selector, PairedSelector)
+    h.data.spot = D("25001")
+    h.data.opt["NIFTY25050CE"] = D("99")
+    await h.at(9, 15, 1)
+    h.data.opt["NIFTY25050CE"] = D("100")
+    await h.at(9, 15, 2)
+    h.data.opt["NIFTY25050CE"] = D("101")
+    await h.at(9, 15, 3)
+    assert h.engine.ctx.position and h.engine.ctx.position.symbol == "NIFTY25050CE"
+
+
 async def test_old_saved_pool_requires_correction_without_legacy_fallback(clean_db):
     from tests.unit.test_window_reference import later_window
     h = later_window()
@@ -380,6 +450,54 @@ def test_exact_average_touch_qualifies_after_observed_crossing():
     assert not poll(sel, 0, 26000, 138, 130, (120, 150))
     signal = poll(sel, 1, 26000, 139, 129, (120, 150))
     assert signal.symbol == "NIFTY26000CE"
+
+
+@pytest.mark.parametrize("side,spot,opens,first,second", [
+    (Side.CE, 26000, (100, 90), (109, 85), (110, 85)),
+    (Side.PE, 25980, (154.25, 132.40), (140, 144), (140, 150)),
+])
+def test_client_examples_require_observed_crossing(side, spot, opens, first, second):
+    sel = selector((0,), confirm_ticks=1)
+    average = D("110") if side == Side.CE else D("144.90")
+    for slot in sel.slots:
+        slot.average = average
+    assert not poll(sel, 0, spot, *first, opens)
+    signal = poll(sel, 1, spot, *second, opens)
+    assert signal is not None and signal.instrument_side == side
+
+
+def test_client_example_c_rejects_invalid_buy_alignment():
+    sel = selector((0,), confirm_ticks=1)
+    for slot in sel.slots:
+        slot.average = D("144.90")
+    assert not poll(sel, 0, 26000, "140", "120", ("154.25", "132.40"))
+    assert not poll(sel, 1, 26000, "160", "120", ("154.25", "132.40"))
+    assert sel._status["NIFTY26000CE"] == "Opening premium at or above average"
+
+
+@pytest.mark.parametrize("bad", [D("NaN"), D("Infinity"), D("-Infinity"), D("0"), D("-1"), "bad", "123"])
+def test_invalid_quote_fails_closed_and_clears_crossing(bad):
+    sel = selector((0,), confirm_ticks=1)
+    assert not poll(sel, 0, 26000, 138, 130, (120, 150))
+    quotes = {s.symbol: Quote(s.symbol, D(130), open=D(120), observed_at=T(1)) for s in sel.slots}
+    quotes[sel.config.ce_slots[0].symbol].ltp = bad
+    assert not sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(1)), quotes, T(1), 3)
+    assert not poll(sel, 2, 26000, 139, 129, (120, 150))
+
+
+@pytest.mark.parametrize("bad", [D("NaN"), D("Infinity"), D("0"), D("-1"), "bad"])
+def test_invalid_open_blocks_and_invalid_dispatch_quote_is_rejected(bad):
+    sel = selector((0,), confirm_ticks=1)
+    for sec, price in enumerate([138, 139]):
+        signal = poll(sel, sec, 26000, price, 130, (120, 150))
+    assert signal is not None
+    spot = Quote("spot", D(26000), observed_at=T(1))
+    ce = Quote("NIFTY26000CE", D(139), open=bad, observed_at=T(1))
+    pe = Quote("NIFTY26000PE", D(130), open=D(150), observed_at=T(1))
+    ok, _ = sel.validate_claim(signal, spot, {ce.symbol: ce, pe.symbol: pe}, T(1), 3)
+    assert not ok
+    sel.on_entry_rejected(signal.symbol)
+    assert not sel.evaluate_batch(spot, {ce.symbol: ce, pe.symbol: pe}, T(1), 3)
 
 
 def test_rejection_requires_new_crossing_before_retry():

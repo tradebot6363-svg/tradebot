@@ -1,11 +1,22 @@
 """Provisional paired premium strategy. The engine permits this selector in PAPER only."""
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 from src.core.bias import BiasDirection
 from src.core.conditions import InstrumentSide
 from src.core.multi_strike import MultiStrikeSelector
 from src.core.race_arbiter import ExecutionSignal
+
+
+def _positive_finite(value):
+    if isinstance(value, bool) or not isinstance(value, (Decimal, int, float)):
+        return False
+    try:
+        number = Decimal(str(value))
+        return number.is_finite() and number > 0
+    except (InvalidOperation, TypeError, ValueError):
+        return False
 
 
 @dataclass
@@ -18,16 +29,15 @@ class Leg:
 class PairedSelector(MultiStrikeSelector):
     def start_session(self, spot_open, instruments=None, today=None):
         slots = super().start_session(spot_open, instruments, today)
-        missing = [f"{s.strike}{s.side.value}" for s in slots if s.enabled and not s.resolved]
-        if missing:
-            raise ValueError("Missing required paired contracts: " + ", ".join(missing))
         self.pairs = {}
         for slot in slots:
             if slot.enabled:
                 self.pairs.setdefault(slot.offset_points, {})[slot.side] = slot
+        if not any(all(s.resolved and s.symbol for s in pair.values()) for pair in self.pairs.values()):
+            raise ValueError("Missing required paired contracts: no complete CE/PE pair is available")
         if instruments is not None:
             exchanges = {inst.exchange for inst in instruments if inst.tradingsymbol in self._by_symbol}
-            if len(exchanges) != 1:
+            if len(exchanges) > 1:
                 raise ValueError("Required paired contracts must resolve on a single exchange")
         self.epoch_start = None
         self.last_seen = {}
@@ -59,7 +69,8 @@ class PairedSelector(MultiStrikeSelector):
         limit = min(timeout, float(self.config.opposite_confirmation_max_age_seconds))
         for name, quote, max_age in (("spot", spot, timeout), (slot.symbol, quotes.get(slot.symbol), limit),
                                      (other.symbol, quotes.get(other.symbol), limit)):
-            if not quote or not quote.observed_at or quote.ltp <= 0:
+            if (not quote or not quote.observed_at or not _positive_finite(quote.ltp)
+                    or (quote.open is not None and not _positive_finite(quote.open))):
                 return False, f"Missing timestamped quote: {name}"
             age = (now - quote.observed_at).total_seconds()
             if age < 0 or age > max_age or (self.epoch_start and quote.observed_at < self.epoch_start):
@@ -74,6 +85,8 @@ class PairedSelector(MultiStrikeSelector):
         if direction != expected:
             return False, "Market direction changed"
         candidate, opposite = quotes[slot.symbol], quotes[other.symbol]
+        if abs((candidate.observed_at - opposite.observed_at).total_seconds()) > limit:
+            return False, "Pair quote timestamps exceed freshness skew limit"
         candidate_open, opposite_open = self.opens[slot.symbol], self.opens[other.symbol]
         primary, confirmation = self.legs.get(slot.symbol), self.legs.get(other.symbol)
         if not primary or not confirmation or not primary.below:
@@ -100,41 +113,24 @@ class PairedSelector(MultiStrikeSelector):
 
     def evaluate_batch(self, spot, quotes, now, timeout):
         def fresh(q, limit):
-            return (q and q.observed_at and q.ltp > 0
+            return (q and q.observed_at and _positive_finite(q.ltp)
+                    and (q.open is None or _positive_finite(q.open))
                     and (self.epoch_start is None or q.observed_at >= self.epoch_start)
                     and 0 <= (now - q.observed_at).total_seconds() <= limit)
 
         age_limit = min(timeout, float(self.config.opposite_confirmation_max_age_seconds))
-        missing = [s for s in self._by_symbol if not fresh(quotes.get(s), age_limit)]
         if not fresh(spot, timeout):
-            missing.insert(0, "spot")
-        if missing:
             self.legs.clear()
             self.rows.clear()
-            self._status.update(dict.fromkeys(self._by_symbol, "Waiting for fresh quotes: " + ", ".join(missing)))
-            self.decision_reason = "Waiting for fresh quotes: " + ", ".join(missing)
+            self._status.update(dict.fromkeys(self._by_symbol, "Waiting for fresh spot quote"))
+            self.decision_reason = "Waiting for fresh spot quote"
             return
-        for symbol in self._by_symbol:
-            q = quotes[symbol]
-            prior = self.last_seen.get(symbol)
-            if prior and (q.observed_at < prior[0] or (q.observed_at == prior[0] and q.ltp != prior[1])):
-                self.legs.clear()
-                self.rows.clear()
-                self._status.update(dict.fromkeys(self._by_symbol, "Inconsistent broker timestamp"))
-                self.decision_reason = f"Inconsistent broker timestamp: {symbol}"
-                return
-        new_symbols = {s for s in self._by_symbol if self.last_seen.get(s) != (quotes[s].observed_at, quotes[s].ltp)}
-        self.last_seen.update({s: (quotes[s].observed_at, quotes[s].ltp) for s in new_symbols})
         bias = self.on_spot_tick(spot.ltp)
-        for symbol in self._by_symbol:
-            q = quotes[symbol]
-            if q.open and q.open > 0:
-                self.opens.setdefault(symbol, q.open)
-        if len(self.opens) != len(self._by_symbol) or bias == BiasDirection.NEUTRAL:
+        if bias == BiasDirection.NEUTRAL:
             self.legs.clear()
             self.rows.clear()
-            self._status.update(dict.fromkeys(self._by_symbol, "Waiting for direction or official opens"))
-            self.decision_reason = "Waiting for direction or official opens"
+            self._status.update(dict.fromkeys(self._by_symbol, "Waiting for direction"))
+            self.decision_reason = "Waiting for direction"
             return
         if not self.arbiter.is_within_window(now.strftime("%H:%M:%S")) or not self.guard.can_enter(now).allowed:
             return
@@ -145,6 +141,38 @@ class PairedSelector(MultiStrikeSelector):
             pair = self.pairs[offset]
             candidate = pair[side]
             other = pair[InstrumentSide.PE if side == InstrumentSide.CE else InstrumentSide.CE]
+            slots = (candidate, other)
+            symbols = [s.symbol for s in slots if s.symbol]
+            problem = None
+            if any(not s.resolved or not s.symbol for s in slots):
+                problem = f"Pair offset {offset}: contract unresolved"
+            elif any(not fresh(quotes.get(s.symbol), age_limit) for s in slots):
+                problem = f"Pair offset {offset}: waiting for fresh quotes"
+            elif abs((quotes[candidate.symbol].observed_at - quotes[other.symbol].observed_at).total_seconds()) > age_limit:
+                problem = f"Pair offset {offset}: quote timestamp skew exceeds limit"
+            else:
+                for symbol in symbols:
+                    q = quotes[symbol]
+                    prior = self.last_seen.get(symbol)
+                    if prior and (q.observed_at < prior[0] or (q.observed_at == prior[0] and q.ltp != prior[1])):
+                        problem = f"Pair offset {offset}: inconsistent broker timestamp: {symbol}"
+                        break
+            if not problem:
+                for symbol in symbols:
+                    q = quotes[symbol]
+                    if q.open is not None:
+                        self.opens.setdefault(symbol, q.open)
+                if any(symbol not in self.opens for symbol in symbols):
+                    problem = f"Pair offset {offset}: waiting for official opens"
+            if problem:
+                for symbol in symbols:
+                    self.legs.pop(symbol, None)
+                    self.rows.pop(symbol, None)
+                    self._status[symbol] = problem
+                decisions.append(problem)
+                continue
+            new_symbols = {s for s in symbols if self.last_seen.get(s) != (quotes[s].observed_at, quotes[s].ltp)}
+            self.last_seen.update({s: (quotes[s].observed_at, quotes[s].ltp) for s in new_symbols})
             for slot in (candidate, other):
                 sym = slot.symbol
                 q = quotes[sym]
@@ -204,6 +232,7 @@ class PairedSelector(MultiStrikeSelector):
     def snapshot(self):
         result = super().snapshot()
         result["strategy_version"] = "paired_v1"
+        result["expiry"] = self.expiry.isoformat() if self.expiry else None
         for row in result["ce"] + result["pe"]:
             row.update(trigger_level=None, level_eligible=False)
             row.update(self.rows.get(row["symbol"], {}))
