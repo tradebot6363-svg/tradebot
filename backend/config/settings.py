@@ -126,6 +126,9 @@ class AppSettings(BaseSettings):
     KOTAKNEO_MPIN: str = ""
     KOTAKNEO_TOTP_SECRET: str = ""
     KOTAKNEO_LOGIN_BASE_URL: str = "https://mis.kotaksecurities.com"
+    KOTAKNEO_QUOTE_DIAGNOSTICS: bool = False
+    KOTAKNEO_DIAGNOSTIC_SYMBOLS: str = ""
+    KOTAKNEO_DIAGNOSTIC_DURATION_SECONDS: int = 180
 
     # Zerodha Kite Connect credentials (alternative)
     KITE_API_KEY: str = ""

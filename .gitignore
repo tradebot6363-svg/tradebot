@@ -4,6 +4,7 @@
 !.env.example
 backend/data/*.db*
 backend/data/ticks/
+backend/data/diagnostics/
 backend/data/angel_instruments_cache.json
 backend/logs/
 backend/.venv/

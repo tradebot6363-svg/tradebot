@@ -72,6 +72,12 @@ def create_broker_adapter(settings):
             if broker_type == "KOTAKNEO"
             else _kite(settings)
         )
+        if broker_type == "KOTAKNEO" and settings.KOTAKNEO_QUOTE_DIAGNOSTICS:
+            from src.brokers.kotakneo.quote_diagnostics import QuoteDiagnostics
+            data_source.quote_diagnostics = QuoteDiagnostics(
+                settings.KOTAKNEO_DIAGNOSTIC_SYMBOLS, settings.KOTAKNEO_DIAGNOSTIC_DURATION_SECONDS,
+                ROOT_DIR / "data" / "diagnostics")
+            logger.info("PAPER quote diagnostics enabled for selected contracts; capture expires automatically.")
         from src.storage.session import AsyncSessionLocal
         import hashlib
         identity = (settings.ANGELONE_CLIENT_ID if broker_type == "ANGELONE" else

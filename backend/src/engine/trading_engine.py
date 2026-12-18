@@ -1026,6 +1026,29 @@ class TradingEngine:
             spot = quotes.get(ctx.spot.tradingsymbol)
             if spot and spot.observed_at is None:
                 quotes.pop(ctx.spot.tradingsymbol)
+        diagnostics = getattr(getattr(self.broker, "data_source", None), "quote_diagnostics", None) if self.settings.TRADE_MODE == "PAPER" else None
+        if diagnostics:
+            try:
+                requested_diagnostic_symbols = {inst.tradingsymbol for inst in self._poll_set()}
+                for symbol in diagnostics.symbols:
+                    if symbol not in requested_diagnostic_symbols:
+                        continue
+                    original = raw_quotes.get(symbol)
+                    reason = None
+                    if not original:
+                        reason = "No normalized quote returned by adapter"
+                    elif symbol not in quotes:
+                        if original.observed_at:
+                            age = (received - original.observed_at).total_seconds()
+                            reason = f"Engine poll filtered quote: timestamp age {age:.3f}s; limit {timeout}s"
+                        else:
+                            reason = "Engine poll filtered invalid quote"
+                    elif not original.observed_at:
+                        reason = "Selector requires a broker timestamp"
+                    previous = self.selector.last_seen.get(symbol) if isinstance(self.selector, PairedSelector) else None
+                    diagnostics.decision(symbol, original, previous, reason, phase="engine_poll")
+            except Exception as exc:
+                logger.warning("Quote diagnostics skipped (%s)", type(exc).__name__)
         self._latest_quotes = quotes
         if quotes:
             for sym, q in quotes.items():
@@ -1184,7 +1207,17 @@ class TradingEngine:
         if isinstance(sel, PairedSelector):
             if self.settings.TRADE_MODE != "PAPER":
                 return
+            diagnostics = getattr(getattr(self.broker, "data_source", None), "quote_diagnostics", None)
+            previous = dict(sel.last_seen) if diagnostics else None
             signal = sel.evaluate_batch(spot_q, quotes, now, self.settings.system.stale_feed_timeout_seconds)
+            if diagnostics:
+                try:
+                    for symbol in diagnostics.symbols:
+                        status = sel._status.get(symbol, "Not evaluated")
+                        reason = status if status.startswith(("Pair offset", "Waiting for fresh spot")) else None
+                        diagnostics.decision(symbol, quotes.get(symbol), previous.get(symbol), reason, status)
+                except Exception as exc:
+                    logger.warning("Quote diagnostics skipped (%s)", type(exc).__name__)
             if not signal and sel.decision_reason != sel.last_logged_decision:
                 sel.last_logged_decision = sel.decision_reason
                 self.log("INFO", "STRATEGY", "PAIRED_WAITING",
@@ -1255,6 +1288,17 @@ class TradingEngine:
                 await self._enter(now, signal, inst, q)
                 break
 
+    def _diagnose_entry_revalidation(self, selector, quotes, reason, phase):
+        diagnostics = getattr(getattr(self.broker, "data_source", None), "quote_diagnostics", None) if self.settings.TRADE_MODE == "PAPER" else None
+        if diagnostics:
+            try:
+                for symbol in diagnostics.symbols:
+                    if symbol in selector._by_symbol:
+                        diagnostics.decision(symbol, quotes.get(symbol), selector.last_seen.get(symbol), reason,
+                                             "Entry revalidation", phase=phase)
+            except Exception as exc:
+                logger.warning("Quote diagnostics skipped (%s)", type(exc).__name__)
+
     async def _enter(self, now: datetime, signal: ExecutionSignal, inst: InstrumentInfo, q: Quote) -> None:
         ctx, params = self.ctx, self.ctx.params
         claimed_signal = signal
@@ -1303,6 +1347,7 @@ class TradingEngine:
                     bid=q.bid, ask=q.ask, depth_qty=q.depth_qty, order_value=q.ltp * qty, lots=lots, day_pnl=day_pnl)
                 if reject:
                     valid, reason = False, reject.value
+            self._diagnose_entry_revalidation(selector, current, None if valid else reason, "entry_revalidation")
             if not valid:
                 selector.on_entry_rejected(signal.symbol)
                 self.log("WARNING", "STRATEGY", "SIGNAL_REVALIDATION_FAILED", f"{signal.symbol}: {reason}; setup reset")
@@ -1337,6 +1382,8 @@ class TradingEngine:
                         ok, reason = False, "Entry window ended"
                 except Exception as exc:
                     ok, reason = False, f"Dispatch validation failed ({type(exc).__name__})"
+                    latest = {}
+                self._diagnose_entry_revalidation(selector, latest, None if ok else reason, "pre_dispatch")
                 if not ok:
                     dispatch_blocked_reason = reason
                     self.log("WARNING", "STRATEGY", "SIGNAL_DISPATCH_BLOCKED", f"{claimed_signal.symbol}: {reason}")

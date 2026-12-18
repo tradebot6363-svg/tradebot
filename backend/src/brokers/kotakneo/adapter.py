@@ -292,6 +292,7 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
         self._instruments_exchange: Optional[str] = None
         self._symbol_token_map: Dict[str, str] = {}
         self._order_meta: Dict[str, Dict[str, str]] = {}
+        self.quote_diagnostics = None
 
     def _http(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -483,6 +484,7 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                 continue
 
             rows = payload if isinstance(payload, list) else payload.get("data", []) if isinstance(payload, dict) else []
+            received_at = datetime.now(timezone.utc) if self.quote_diagnostics else None
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -498,6 +500,14 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                     continue
 
                 ltp = _to_decimal(row.get("ltp"))
+                timestamp_field, observed_at = next(((key, parsed) for key in ("lstup_time", "last_updated", "timestamp", "last_traded_time")
+                                                    if (parsed := quote_timestamp(row.get(key))) is not None), (None, None))
+                if self.quote_diagnostics:
+                    try:
+                        self.quote_diagnostics.raw(matched.tradingsymbol, row, timestamp_field, observed_at, received_at,
+                                                   "Missing or nonpositive LTP" if ltp is None or ltp <= 0 else None)
+                    except Exception as exc:
+                        logger.warning("Quote diagnostics skipped (%s)", type(exc).__name__)
                 if ltp is None or ltp <= 0:
                     continue
                 ohlc = row.get("ohlc") if isinstance(row.get("ohlc"), dict) else {}
@@ -522,8 +532,7 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                     symbol=matched.tradingsymbol,
                     ltp=ltp,
                     open=open_px,
-                    observed_at=next((parsed for key in ("lstup_time", "last_updated", "timestamp", "last_traded_time")
-                                      if (parsed := quote_timestamp(row.get(key))) is not None), None),
+                    observed_at=observed_at,
                     bid=bid,
                     ask=ask,
                     depth_qty=depth_qty,
