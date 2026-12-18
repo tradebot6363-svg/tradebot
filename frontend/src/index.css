@@ -229,6 +229,7 @@ html[data-theme='light'] [class~='bg-rose-500/20'] {
 }
 
 html[data-theme='light'] [class~='bg-amber-500/10'],
+html[data-theme='light'] [class~='bg-amber-500/15'],
 html[data-theme='light'] [class~='bg-amber-500/20'] {
   background-color: #fef3c7 !important;
 }
@@ -523,7 +524,8 @@ html[data-theme='light'] ::selection {
     display: none;
   }
 
-  .dashboard-status-list > div {
+  .dashboard-status-list > div,
+  .dashboard-status-list > button {
     flex: 0 0 auto;
     max-width: none;
     overflow-wrap: normal;

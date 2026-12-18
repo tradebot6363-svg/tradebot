@@ -74,6 +74,10 @@ async function run() {
       if (result.result.exceptionDetails) throw new Error(result.result.exceptionDetails.text);
       return result.result.result.value;
     };
+    const setViewport = async (width, height) => {
+      await new Promise(resolve => { const key = ++id; pending.set(key, resolve); ws.send(JSON.stringify({ id: key, method: 'Emulation.setDeviceMetricsOverride', params: { width, height, deviceScaleFactor: 1, mobile: false } })); });
+    };
+    await setViewport(1920, 1080);
     await delay(2000);
     let text = await evaluate('document.body.innerText');
     assert.match(text, /Filled - position open/);
@@ -82,18 +86,26 @@ async function run() {
     assert.match(text, /10:00:02/);
     assert.match(text, /paired_v1 average=139 confirmations=2\/2/);
     assert.doesNotMatch(text, /Spot level/);
+    assert.equal(await evaluate("[...document.querySelectorAll('[aria-label*=" + '"table; scroll horizontally' + "]')].every(x => x.scrollWidth <= x.clientWidth)"), true);
     assert.match(text, /TRADING READY/);
     state.engine_health = { trading_ready: true, readiness: 'PARTIAL', readiness_reasons: ['Offset +50: quote missing, invalid or stale'] };
     await evaluate('location.reload()');
     await delay(1800);
     text = await evaluate('document.body.innerText');
     assert.match(text, /PARTIALLY READY/);
+    await evaluate("[...document.querySelectorAll('button')].find(x => x.textContent.includes('PARTIALLY READY')).click()");
+    text = await evaluate('document.body.innerText');
     assert.match(text, /Offset \+50: quote missing/);
+    await setViewport(390, 844);
+    assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true);
+    await setViewport(1920, 1080);
     state.engine_health = { trading_ready: false, readiness: 'LOCKED', readiness_reasons: ['Entry safety lock active'] };
     await evaluate('location.reload()');
     await delay(1800);
     text = await evaluate('document.body.innerText');
     assert.match(text, /TRADING LOCKED/);
+    await evaluate("[...document.querySelectorAll('button')].find(x => x.textContent.includes('TRADING LOCKED')).click()");
+    text = await evaluate('document.body.innerText');
     assert.match(text, /Entry safety lock active/);
     await evaluate("[...document.querySelectorAll('button')].find(x => x.textContent.includes('Orders & Positions')).click()");
     await delay(500);

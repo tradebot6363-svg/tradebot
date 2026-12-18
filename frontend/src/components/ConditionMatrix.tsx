@@ -21,12 +21,12 @@ const quoteTime = (value: string | null | undefined) => {
 const shortStatus = (status: string) => status.startsWith('Waiting for fresh quotes:') ? 'Waiting for fresh quotes' : status;
 
 const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string; paired: boolean }> = ({ title, rows, tone, paired }) => (
-  <div className={`bg-[#0c111c] rounded-2xl p-5 shadow-xl border ${rows.some(r => r.is_winner) ? 'border-emerald-500/60 ring-1 ring-emerald-500/30' : 'border-slate-800'}`}>
+  <div className={`min-w-0 bg-[#0c111c] rounded-2xl p-5 shadow-xl border ${rows.some(r => r.is_winner) ? 'border-emerald-500/60 ring-1 ring-emerald-500/30' : 'border-slate-800'}`}>
     <div className="flex items-center gap-2.5 border-b border-slate-800/80 pb-3 mb-3">
       <span className={`w-3 h-3 rounded-full ${tone}`}></span>
       <h2 className="text-sm font-bold uppercase tracking-wider text-white">{title}</h2>
     </div>
-    <div className="overflow-x-auto">
+    <div className="overflow-x-auto" role="region" aria-label={`${title} table; scroll horizontally for all columns`} tabIndex={0}>
       <table className="w-full min-w-[850px] text-xs mono">
         <thead>
           <tr className="text-slate-500 text-left">
@@ -75,7 +75,7 @@ export const ConditionMatrix: React.FC<Props> = ({ pool, message }) => {
         {pool.strategy_version === 'paired_v1' ? 'Candidate: condition 1 is Open < Avg; condition 2 is LTP > Open and LTP ≥ Avg. Opposite: condition 1 is LTP < Open; condition 2 is LTP < Avg. A selected signal is not necessarily a filled order.' : <>Matrix: the direction-aligned option must be Open &gt; Avg and LTP &gt; Avg; an opposite-side option must be Open &lt; Avg and LTP &lt; Avg.
         Both legs require consecutive confirming ticks.</>}
       </div>
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <div className="grid grid-cols-1 gap-5">
         <Side paired={pool.strategy_version === 'paired_v1'} title="CALL (CE) strike pool" rows={pool.ce} tone="bg-emerald-400" />
         <Side paired={pool.strategy_version === 'paired_v1'} title="PUT (PE) strike pool" rows={pool.pe} tone="bg-rose-400" />
       </div>
