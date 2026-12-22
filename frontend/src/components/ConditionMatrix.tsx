@@ -5,6 +5,8 @@ import type { PoolRow, PoolSnapshot } from '../types';
 interface Props {
   pool: PoolSnapshot | null | undefined;
   message?: string;
+  windowStart?: string | null;
+  windowEnd?: string | null;
 }
 
 const Flag: React.FC<{ ok: boolean }> = ({ ok }) => (
@@ -58,11 +60,12 @@ const Side: React.FC<{ title: string; rows: PoolRow[]; tone: string; paired: boo
   </div>
 );
 
-export const ConditionMatrix: React.FC<Props> = ({ pool, message }) => {
+export const ConditionMatrix: React.FC<Props> = ({ pool, message, windowStart, windowEnd }) => {
   if (!pool) {
+    const windowText = windowStart && windowEnd ? ` Active window: ${windowStart}–${windowEnd}.` : '';
     return (
       <div className="bg-[#0c111c] border border-slate-800 rounded-2xl p-6 text-sm text-slate-400">
-        Strike pool is built when the window reference is available.{message ? ` Status: ${message}` : ''}
+        Strike pool is built when the window reference is available.{windowText}{message ? ` Status: ${message}` : ''}
       </div>
     );
   }

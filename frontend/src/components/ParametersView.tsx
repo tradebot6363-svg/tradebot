@@ -3,7 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { SlidersHorizontal, Unlock, CheckCircle2, Clock, Globe } from 'lucide-react';
 import { StrikePoolPanel } from './StrikePoolPanel';
 
-export const ParametersView: React.FC = () => {
+export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) => {
   const [exchange, setExchange] = useState('NFO');
   const [underlying, setUnderlying] = useState('NIFTY');
   const [strikeRule, setStrikeRule] = useState('ATM');
@@ -26,30 +26,31 @@ export const ParametersView: React.FC = () => {
     { label: 'SENSEX', step: 100 }
   ];
 
-  useEffect(() => {
-    const fetchParams = async () => {
-      try {
-        const res = await apiFetch('/api/settings/current');
-        if (res.ok) {
-          const d = await res.json();
-          const s = d.settings;
-          setCeAvg(s.reference_ce_avg);
-          setPeAvg(s.reference_pe_avg);
-          setLots(s.lots);
-          setSl(s.stop_loss_points);
-          setTarget(s.target_points);
-          setVersion(s.version || 1);
-          if (s.exchange) setExchange(s.exchange);
-          if (s.underlying) setUnderlying(s.underlying);
-          if (s.strike_rule) setStrikeRule(s.strike_rule);
-          if (s.strike_step) setStrikeStep(s.strike_step);
-          if (s.trigger_window_start) setWindowStart(s.trigger_window_start);
-          if (s.trigger_window_end) setWindowEnd(s.trigger_window_end);
-        }
-      } catch (e) {
-        console.error(e);
+  const fetchParams = async () => {
+    try {
+      const res = await apiFetch('/api/settings/current');
+      if (res.ok) {
+        const d = await res.json();
+        const s = d.settings;
+        setCeAvg(s.reference_ce_avg);
+        setPeAvg(s.reference_pe_avg);
+        setLots(s.lots);
+        setSl(s.stop_loss_points);
+        setTarget(s.target_points);
+        setVersion(s.version || 1);
+        if (s.exchange) setExchange(s.exchange);
+        if (s.underlying) setUnderlying(s.underlying);
+        if (s.strike_rule) setStrikeRule(s.strike_rule);
+        if (s.strike_step) setStrikeStep(s.strike_step);
+        if (s.trigger_window_start) setWindowStart(s.trigger_window_start);
+        if (s.trigger_window_end) setWindowEnd(s.trigger_window_end);
       }
-    };
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  useEffect(() => {
     fetchParams();
   }, []);
 
@@ -86,6 +87,8 @@ export const ParametersView: React.FC = () => {
       if (res.ok) {
         setStatusMsg(data.message);
         setVersion(data.version);
+        await fetchParams();
+        onSaved?.();
       } else {
         const msg = typeof data.detail === 'string'
           ? data.detail

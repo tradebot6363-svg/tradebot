@@ -134,6 +134,25 @@ export const Header: React.FC<HeaderProps> = ({ state, isConnected, theme, onTog
               <span className="ml-1.5 font-normal" aria-hidden="true">{showReadinessDetails ? '▴' : '▾'}</span>
             </button>
 
+            <div
+              title={readinessDetails}
+              className={`whitespace-nowrap px-2.5 py-1 rounded-md border font-bold mono ${
+                readiness === 'READY'
+                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                  : readiness === 'PARTIAL'
+                  ? 'bg-amber-500/15 border-amber-500/30 text-amber-400'
+                  : 'bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+            >
+              <span>
+                {readiness === 'READY'
+                  ? 'DATA: LIVE'
+                  : readiness === 'PARTIAL'
+                  ? 'DATA: PARTIAL'
+                  : 'DATA: WAITING'}
+              </span>
+            </div>
+
             <div className="px-2 py-1 rounded-md bg-slate-900 border border-slate-800 text-slate-400 flex items-center gap-1 mono text-[11px]">
               {isConnected ? <Wifi className="w-3 h-3 text-emerald-400" /> : <WifiOff className="w-3 h-3 text-rose-400" />}
               <span>{isConnected ? 'WS LIVE' : 'CONNECTING'}</span>

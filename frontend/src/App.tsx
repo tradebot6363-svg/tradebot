@@ -268,7 +268,7 @@ export function App() {
           <div className="space-y-5 animate-in fade-in duration-200">
             <MetricCards state={state} />
             <ActivePositionsView positions={state?.positions ?? (state?.position ? [state.position] : [])} />
-            <ConditionMatrix pool={state?.pool} message={state?.message} />
+            <ConditionMatrix pool={state?.pool} message={state?.message} windowStart={(state as any)?.window_start} windowEnd={(state as any)?.window_end} />
             <DecisionJournal logs={state?.event_journal} />
           </div>
         )}
@@ -281,7 +281,7 @@ export function App() {
 
         {activeTab === 'parameters' && (
           <div className="animate-in fade-in duration-200">
-            <ParametersView />
+            <ParametersView onSaved={handleRefresh} />
           </div>
         )}
 

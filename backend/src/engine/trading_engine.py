@@ -376,6 +376,9 @@ class TradingEngine:
             )
             self.state["fsm_state"] = self.fsm.current_state.value
             self.state["message"] = self._message
+            self.state["window_start"] = self.arbiter.window_start
+            self.state["window_end"] = self.arbiter.window_end
+            await self._publish()
             return session_is_open
 
     async def _reconcile_stream(self, instruments: Iterable[InstrumentInfo]) -> None:
@@ -2036,6 +2039,8 @@ class TradingEngine:
         st["trading_day"] = bool(ctx and ctx.trading_day)
         st["message"] = self._message
         st["trades_today"] = self.guard.trades_today
+        st["window_start"] = self.arbiter.window_start
+        st["window_end"] = self.arbiter.window_end
         if sel and sel.window_reference is not None:
             st["window_reference"] = float(sel.window_reference)
             direction = sel.direction()
