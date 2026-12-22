@@ -71,3 +71,17 @@ async def get_live_status():
 @router.get("/events")
 async def get_events():
     return state_cache["event_journal"]
+
+
+@router.post("/events/clear")
+async def clear_events():
+    from sqlalchemy import delete
+    from src.storage.models import EventLog
+    from src.storage.session import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as s:
+        res = await s.execute(delete(EventLog))
+        await s.commit()
+        deleted = res.rowcount or 0
+    state_cache["event_journal"] = []
+    return {"status": "SUCCESS", "deleted": deleted}

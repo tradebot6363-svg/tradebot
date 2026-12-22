@@ -1,6 +1,6 @@
 import { apiFetch } from '../lib/api';
 import React, { useEffect, useState } from 'react';
-import { FileText, Wallet } from 'lucide-react';
+import { FileText, Trash2, Wallet } from 'lucide-react';
 import type { OrderItem, ClosedPosition, ActivePosition } from '../types';
 
 export const OrdersView: React.FC = () => {
@@ -9,32 +9,86 @@ export const OrdersView: React.FC = () => {
   const [interrupted, setInterrupted] = useState<ClosedPosition[]>([]);
   const [active, setActive] = useState<ActivePosition[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const fetchData = async () => {
+    try {
+      const [ordRes, posRes] = await Promise.all([
+        apiFetch('/api/orders/list'),
+        apiFetch('/api/orders/positions')
+      ]);
+      if (!ordRes.ok || !posRes.ok) throw new Error(`Refresh failed (${!ordRes.ok ? ordRes.status : posRes.status})`);
+      const [orderData, posData] = await Promise.all([ordRes.json(), posRes.json()]);
+      setOrders(orderData);
+      setClosed(posData.closed || []);
+      setInterrupted(posData.interrupted || []);
+      setActive(posData.active || []);
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : 'Unable to refresh orders and positions');
+    }
+  };
 
   useEffect(() => {
-    let activeEffect = true;
-    const fetchData = async () => {
-      try {
-        const [ordRes, posRes] = await Promise.all([
-          apiFetch('/api/orders/list'),
-          apiFetch('/api/orders/positions')
-        ]);
-        if (!ordRes.ok || !posRes.ok) throw new Error(`Refresh failed (${!ordRes.ok ? ordRes.status : posRes.status})`);
-        const [orderData, posData] = await Promise.all([ordRes.json(), posRes.json()]);
-        if (activeEffect) {
-          setOrders(orderData);
-          setClosed(posData.closed || []);
-          setInterrupted(posData.interrupted || []);
-          setActive(posData.active || []);
-          setLoadError(null);
-        }
-      } catch (e) {
-        if (activeEffect) setLoadError(e instanceof Error ? e.message : 'Unable to refresh orders and positions');
-      }
-    };
     fetchData();
     const timer = setInterval(fetchData, 3000);
-    return () => { activeEffect = false; clearInterval(timer); };
+    return () => clearInterval(timer);
   }, []);
+
+  const handleOrderAction = async (kind: 'pdf' | 'pdf_delete' | 'delete_15d' | 'delete_all') => {
+    if (kind === 'pdf_delete' && !window.confirm('Download PDF backup and delete all closed orders, trades, and journal logs?')) return;
+    if (kind === 'delete_15d' && !window.confirm('Delete order & trade logs older than 15 days?')) return;
+    if (kind === 'delete_all' && !window.confirm('Delete ALL closed order & trade logs? (Active/open positions are protected.)')) return;
+    setBusyAction(kind);
+    setActionMsg(null);
+    try {
+      if (kind === 'pdf' || kind === 'pdf_delete') {
+        const res = await apiFetch('/api/reports/export-pdf');
+        if (!res.ok) {
+          setActionMsg({ kind: 'err', text: `PDF backup failed (${res.status})` });
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `tradebot_backup_${new Date().toISOString().slice(0, 10)}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
+      if (kind !== 'pdf') {
+        const mode = kind === 'delete_15d' ? 'older_than_15_days' : 'all';
+        const res = await apiFetch('/api/reports/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode, include_events: true }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setActionMsg({ kind: 'err', text: data.detail || `Delete failed (${res.status})` });
+          return;
+        }
+        await fetchData();
+        setActionMsg({
+          kind: 'ok',
+          text: kind === 'pdf_delete'
+            ? 'PDF backup downloaded and order/trade history cleared.'
+            : mode === 'older_than_15_days'
+              ? 'Removed order & trade history older than 15 days.'
+              : 'All closed order & trade logs cleared.',
+        });
+      } else {
+        setActionMsg({ kind: 'ok', text: 'PDF backup downloaded.' });
+      }
+    } catch (e) {
+      setActionMsg({ kind: 'err', text: e instanceof Error ? e.message : 'Action failed' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -55,9 +109,53 @@ export const OrdersView: React.FC = () => {
       
       {/* Orders Ledger */}
       <div className="bg-[#0c111c] border border-slate-800 rounded-2xl p-5 shadow-xl">
-        <h2 className="text-sm font-bold uppercase tracking-wider text-white mb-4 flex items-center gap-2">
-          <FileText className="w-4 h-4 text-blue-400" /> Orders Ledger
-        </h2>
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+          <div>
+            <h2 className="text-sm font-bold uppercase tracking-wider text-white flex items-center gap-2">
+              <FileText className="w-4 h-4 text-blue-400" /> Orders Ledger
+            </h2>
+            <p className="text-[11px] text-slate-500 mt-0.5">Keeps last 15 days automatically. Export PDF backup or clear closed logs.</p>
+            {actionMsg && (
+              <p className={`text-xs mt-1 font-medium ${actionMsg.kind === 'ok' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                {actionMsg.text}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => handleOrderAction('pdf')}
+              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 transition"
+            >
+              <FileText className="w-3.5 h-3.5" /> Backup PDF
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => handleOrderAction('pdf_delete')}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 transition"
+            >
+              <FileText className="w-3.5 h-3.5" /> PDF &amp; Delete
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => handleOrderAction('delete_15d')}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-900/60 disabled:opacity-50 text-rose-300 border border-rose-500/30 font-bold text-xs flex items-center gap-1.5 transition"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Delete &gt;15d
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => handleOrderAction('delete_all')}
+              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 transition"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Delete All
+            </button>
+          </div>
+        </div>
         <div className="orders-table overflow-x-auto">
           <table className="w-full min-w-[900px] text-left text-xs">
             <thead className="bg-slate-900/80 text-slate-400 uppercase text-[10px] font-bold tracking-wider border-b border-slate-800">

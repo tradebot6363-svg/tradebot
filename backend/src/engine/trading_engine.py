@@ -734,6 +734,14 @@ class TradingEngine:
         w_start = params.get("trigger_window_start", self.settings.schedule.trigger_window_start)
         w_end = params.get("trigger_window_end", self.settings.schedule.trigger_window_end)
         async with self.session_factory() as s:
+            try:
+                from src.storage.retention import purge_old_history
+                purged = await purge_old_history(s, now=now)
+                total_purged = sum(purged.values())
+                if total_purged > 0:
+                    logger.info("15-day retention cleanup removed %d old records: %s", total_purged, purged)
+            except Exception as exc:
+                logger.warning("15-day retention cleanup skipped: %s", exc)
             entries = await OrderRepository.count_entry_orders(s, d.isoformat())
             open_rows = await PositionRepository.get_open_all(s)
             window_traded = await OrderRepository.has_entry_for_window(s, d.isoformat(), w_start, w_end)

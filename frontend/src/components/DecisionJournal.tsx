@@ -1,5 +1,6 @@
-import React from 'react';
-import { Radio } from 'lucide-react';
+import React, { useState } from 'react';
+import { Radio, Trash2 } from 'lucide-react';
+import { apiFetch } from '../lib/api';
 import type { EventLog } from '../types';
 
 interface DecisionJournalProps {
@@ -7,6 +8,18 @@ interface DecisionJournalProps {
 }
 
 export const DecisionJournal: React.FC<DecisionJournalProps> = ({ logs }) => {
+  const [clearing, setClearing] = useState(false);
+
+  const handleClear = async () => {
+    if (!window.confirm('Clear Decision Journal & Audit logs? (Logs also auto-delete after 15 days.)')) return;
+    setClearing(true);
+    try {
+      await apiFetch('/api/monitor/events/clear', { method: 'POST' });
+    } finally {
+      setClearing(false);
+    }
+  };
+
   const getBadgeColor = (lvl: string) => {
     if (lvl === 'CRITICAL') return 'bg-rose-500/20 text-rose-300 border border-rose-500/30';
     if (lvl === 'WARNING') return 'bg-amber-500/20 text-amber-300 border border-amber-500/30';
@@ -20,7 +33,17 @@ export const DecisionJournal: React.FC<DecisionJournalProps> = ({ logs }) => {
           <Radio className="w-4 h-4 text-emerald-400 animate-pulse-subtle" />
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">Live Decision & Activity Journal</h3>
         </div>
-        <span className="text-[11px] text-slate-500">Recent engine events</span>
+        <div className="flex items-center gap-3">
+          <span className="text-[11px] text-slate-500">Auto-deletes after 15 days</span>
+          <button
+            type="button"
+            disabled={clearing}
+            onClick={handleClear}
+            className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-900/60 disabled:opacity-50 text-rose-300 border border-rose-500/30 text-[10px] font-bold flex items-center gap-1 transition"
+          >
+            <Trash2 className="w-3 h-3" /> Clear
+          </button>
+        </div>
       </div>
 
       <div className="space-y-2 max-h-56 overflow-y-auto custom-scrollbar font-mono text-xs">

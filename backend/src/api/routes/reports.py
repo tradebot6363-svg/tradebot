@@ -5,17 +5,28 @@ Performance reports computed from the closed positions in the database.
 import csv
 import io
 from collections import OrderedDict
-from typing import Any, Dict, List
+from datetime import datetime
+from typing import Any, Dict, List, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
+from pydantic import BaseModel
 
 from src.api.auth import verify_token_durable as verify_token
-from src.api.routes.orders import position_row
+from src.api.routes.monitor import state_cache
+from src.api.routes.orders import get_orders, position_row
+from src.core.clock import IST
+from src.storage.pdf_report import generate_backup_pdf
 from src.storage.repository import PositionRepository
+from src.storage.retention import ActiveTradeError, DEFAULT_RETENTION_DAYS, purge_all_closed_history, purge_old_history
 from src.storage.session import AsyncSessionLocal
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"], dependencies=[Depends(verify_token)])
+
+
+class DeleteHistoryRequest(BaseModel):
+    mode: Literal["older_than_15_days", "all"] = "older_than_15_days"
+    include_events: bool = True
 
 
 def compute_summary(closed: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -82,3 +93,33 @@ async def export_trades_csv():
                          p["entry_time"], p["exit_time"], p["exit_reason"], p["gross_pnl"], p["charges"], p["net_pnl"]])
     return Response(content=output.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": "attachment; filename=tradebot_records.csv"})
+
+
+@router.get("/export-pdf")
+async def export_backup_pdf():
+    closed = await _closed()
+    summary = compute_summary(closed)
+    orders = await get_orders()
+    now = datetime.now(IST)
+    pdf_bytes = generate_backup_pdf(summary, closed, orders, now)
+    filename = f"tradebot_backup_{now.strftime('%Y-%m-%d_%H%M%S')}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@router.post("/delete")
+async def delete_history(payload: DeleteHistoryRequest):
+    async with AsyncSessionLocal() as s:
+        if payload.mode == "older_than_15_days":
+            deleted = await purge_old_history(s, retain_days=DEFAULT_RETENTION_DAYS)
+        else:
+            try:
+                deleted = await purge_all_closed_history(s, include_events=payload.include_events)
+            except ActiveTradeError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+            if payload.include_events:
+                state_cache["event_journal"] = []
+    return {"status": "SUCCESS", "mode": payload.mode, "deleted": deleted}
