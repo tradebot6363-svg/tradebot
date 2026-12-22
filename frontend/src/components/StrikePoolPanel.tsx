@@ -35,9 +35,13 @@ export const StrikePoolPanel: React.FC = () => {
   const [msg, setMsg] = useState('');
   const [errors, setErrors] = useState<string[]>([]);
 
+  const syncSeqRef = React.useRef(0);
+  const manualOverrideRef = React.useRef(false);
+
   const syncFromMarket = async (activeCheck = () => true) => {
+    const seq = ++syncSeqRef.current;
     const status = await apiFetch('/api/monitor/status').then(r => r.ok ? r.json() : null).catch(() => null);
-    if (!activeCheck() || !status) return;
+    if (!activeCheck() || !status || seq !== syncSeqRef.current || manualOverrideRef.current) return;
     const live = Number(status.spot_price) > 0 ? Number(status.spot_price) : (Number(status.spot_open) > 0 ? Number(status.spot_open) : null);
     setLiveSpot(live);
     if (Number(status.window_reference) > 0) {
@@ -79,7 +83,10 @@ export const StrikePoolPanel: React.FC = () => {
     previewBase !== null && Number.isFinite(previewBase) && previewBase > 0
       ? String(Math.round((previewBase + offset) / step) * step)
       : '--';
-  const patch = (side: SideKey, i: number, p: Partial<Slot>) => setPool(prev => prev ? ({ ...prev, [side]: prev[side].map((s, idx) => idx === i ? { ...s, ...p } : s) }) : prev);
+  const patch = (side: SideKey, i: number, p: Partial<Slot>) => {
+    setPool(prev => prev ? ({ ...prev, [side]: prev[side].map((s, idx) => idx === i ? { ...s, ...p } : s) }) : prev);
+    setMsg(''); setErrors([]);
+  };
   const addSlot = (side: SideKey) => {
     setPool(prev => !prev || prev[side].length >= MAX_SLOTS_PER_SIDE ? prev : ({ ...prev, [side]: [...prev[side], makeSlot(side, prev[side].length, step)] }));
     setMsg(''); setErrors([]);
@@ -140,12 +147,13 @@ export const StrikePoolPanel: React.FC = () => {
         body.window_reference = spotOpen;
       }
       const res = await apiFetch('/api/strikes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      const d = await res.json();
+      const d = await res.json().catch(() => ({}));
       if (!res.ok) {
         setErrors(Array.isArray(d.detail) ? d.detail.map((x: unknown) => typeof x === 'string' ? x : JSON.stringify(x)) : [String(d.detail ?? `Save failed (${res.status})`)]);
         return;
       }
       setPool(d.pool);
+      manualOverrideRef.current = false;
       setManualOverride(false);
       await syncFromMarket();
       setMsg(`${d.applied === 'IMMEDIATE' ? 'Applied immediately' : 'Saved configuration'}: ${d.pool.ce.length} CE + ${d.pool.pe.length} PE slots.${d.warnings?.length ? ' Warnings: ' + d.warnings.join(' | ') : ''}`);
@@ -209,7 +217,7 @@ export const StrikePoolPanel: React.FC = () => {
         <div className="border-t border-slate-100 bg-slate-50/70 p-4">
           <div className="max-w-sm">
             <label className="mb-1.5 block text-xs font-semibold text-slate-600">Default {isCall ? 'CE' : 'PE'} average premium</label>
-            <input type="number" min="0.01" step="0.05" value={isCall ? pool.ce_default_average : pool.pe_default_average} onChange={e => setPool({ ...pool, [isCall ? 'ce_default_average' : 'pe_default_average']: e.target.value === '' ? 0 : Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" />
+            <input type="number" min="0.01" step="0.05" value={isCall ? pool.ce_default_average : pool.pe_default_average} onChange={e => { setPool({ ...pool, [isCall ? 'ce_default_average' : 'pe_default_average']: e.target.value === '' ? 0 : Number(e.target.value) }); setMsg(''); setErrors([]); }} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" />
             <p className="mt-1 text-[11px] text-slate-400">Existing saved default; each enabled pair requires an explicit matching average.</p>
           </div>
         </div>
@@ -240,11 +248,14 @@ export const StrikePoolPanel: React.FC = () => {
               value={spotOpen ?? ''}
               onChange={e => {
                 const raw = e.target.value;
+                setMsg(''); setErrors([]);
                 if (raw === '') {
+                  manualOverrideRef.current = false;
                   setManualOverride(false);
                   syncFromMarket();
                   return;
                 }
+                manualOverrideRef.current = true;
                 setManualOverride(true);
                 setRefSource('manual');
                 setSpotOpen(Number(raw));
@@ -260,6 +271,7 @@ export const StrikePoolPanel: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  manualOverrideRef.current = false;
                   setManualOverride(false);
                   syncFromMarket();
                 }}
@@ -283,8 +295,8 @@ export const StrikePoolPanel: React.FC = () => {
       <div className="border-t border-slate-200 bg-white px-4 py-4 sm:px-5">
         <div className="mb-3"><h4 className="text-xs font-bold uppercase tracking-wide text-slate-700">Strategy behaviour</h4><p className="mt-0.5 text-[11px] text-slate-500">The directional matrix and dual confirmation are enforced.</p></div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          <div><label className="mb-1.5 block text-xs font-semibold text-slate-600">Direction dead-band (points)</label><input type="number" step="1" min="0" value={pool.direction_deadband_points} onChange={e => setPool({ ...pool, direction_deadband_points: Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /></div>
-          <div><label className="mb-1.5 block text-xs font-semibold text-slate-600">Confirmation ticks</label><input type="number" min={1} max={10} value={pool.confirm_ticks} onChange={e => setPool({ ...pool, confirm_ticks: Number(e.target.value) })} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /></div>
+          <div><label className="mb-1.5 block text-xs font-semibold text-slate-600">Direction dead-band (points)</label><input type="number" step="1" min="0" value={pool.direction_deadband_points} onChange={e => { setPool({ ...pool, direction_deadband_points: Number(e.target.value) }); setMsg(''); setErrors([]); }} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /></div>
+          <div><label className="mb-1.5 block text-xs font-semibold text-slate-600">Confirmation ticks</label><input type="number" min={1} max={10} value={pool.confirm_ticks} onChange={e => { setPool({ ...pool, confirm_ticks: Number(e.target.value) }); setMsg(''); setErrors([]); }} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" /></div>
         </div>
         <p className="mt-3 text-[11px] text-slate-500">The candidate must trade above its own open and above the shared average. The matching opposite premium must trade below its own open and below the shared average.</p>
         {errors.length > 0 && <ul className="mt-4 space-y-1 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">{errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}

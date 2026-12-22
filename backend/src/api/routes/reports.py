@@ -2,6 +2,7 @@
 src/api/routes/reports.py
 Performance reports computed from the closed positions in the database.
 """
+import asyncio
 import csv
 import io
 from collections import OrderedDict
@@ -101,7 +102,7 @@ async def export_backup_pdf():
     summary = compute_summary(closed)
     orders = await get_orders()
     now = datetime.now(IST)
-    pdf_bytes = generate_backup_pdf(summary, closed, orders, now)
+    pdf_bytes = await asyncio.to_thread(generate_backup_pdf, summary, closed, orders, now)
     filename = f"tradebot_backup_{now.strftime('%Y-%m-%d_%H%M%S')}.pdf"
     return Response(
         content=pdf_bytes,

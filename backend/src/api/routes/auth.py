@@ -56,6 +56,8 @@ async def me(request: Request):
 
 @router.post("/logout")
 async def logout(request: Request):
+    if not _valid_origin(request.headers.get("origin"), request.headers.get("host"), request.headers.get("x-forwarded-proto")):
+        raise HTTPException(status_code=403, detail="Untrusted request origin")
     csrf = request.headers.get("x-csrf-token", "")
     expected = request.session.get("csrf_token", "")
     if not request.session.get("authenticated") or not csrf or not expected or not hmac.compare_digest(csrf, expected):

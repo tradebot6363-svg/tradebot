@@ -17,8 +17,8 @@ export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     window.localStorage.getItem('tradebot-theme') === 'dark' ? 'dark' : 'light'
   );
-  const { state, isConnected, isStale, connectionError } = useWebSocket();
   const [authStatus, setAuthStatus] = useState<'checking' | 'authenticated' | 'anonymous'>('checking');
+  const { state, isConnected, isStale, connectionError, refresh } = useWebSocket(authStatus === 'authenticated');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
@@ -65,7 +65,7 @@ export function App() {
   }, [theme]);
 
   const handleRefresh = async () => {
-    try { await apiFetch('/api/monitor/status'); } catch { /* connection status is displayed below */ }
+    await refresh();
   };
 
   if (authStatus === 'checking') return (
@@ -268,7 +268,7 @@ export function App() {
           <div className="space-y-5 animate-in fade-in duration-200">
             <MetricCards state={state} />
             <ActivePositionsView positions={state?.positions ?? (state?.position ? [state.position] : [])} />
-            <ConditionMatrix pool={state?.pool} message={state?.message} windowStart={(state as any)?.window_start} windowEnd={(state as any)?.window_end} />
+            <ConditionMatrix pool={state?.pool} message={state?.message} windowStart={state?.window_start} windowEnd={state?.window_end} />
             <DecisionJournal logs={state?.event_journal} />
           </div>
         )}

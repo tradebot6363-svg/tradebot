@@ -14,23 +14,55 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ theme }) => {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  const fetchReport = async () => {
+  const fetchSeqRef = React.useRef(0);
+
+  const fetchReport = async (activeCheck = () => true) => {
+    const seq = ++fetchSeqRef.current;
     try {
       const res = await apiFetch('/api/reports/summary');
       if (!res.ok) throw new Error(`Report request failed (${res.status})`);
-      setReport(await res.json());
+      const data = await res.json();
+      if (!activeCheck() || seq !== fetchSeqRef.current) return;
+      setReport(data);
       setLoadError(false);
     } catch (e) {
       console.error(e);
-      setLoadError(true);
+      if (activeCheck() && seq === fetchSeqRef.current) setLoadError(true);
     }
   };
 
   useEffect(() => {
-    fetchReport();
-    const timer = setInterval(fetchReport, 30000);
-    return () => clearInterval(timer);
+    let mounted = true;
+    fetchReport(() => mounted);
+    const timer = setInterval(() => fetchReport(() => mounted), 30000);
+    return () => { mounted = false; clearInterval(timer); };
   }, []);
+
+  const downloadCsv = async () => {
+    setBusyAction('csv');
+    setActionMsg(null);
+    try {
+      const res = await apiFetch('/api/reports/export-csv');
+      if (!res.ok) {
+        setActionMsg({ kind: 'err', text: `CSV export failed (${res.status})` });
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `tradebot_records_${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setActionMsg({ kind: 'ok', text: 'CSV backup downloaded.' });
+    } catch (e) {
+      setActionMsg({ kind: 'err', text: e instanceof Error ? e.message : 'CSV export failed' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const downloadPdf = async (): Promise<boolean> => {
     const res = await apiFetch('/api/reports/export-pdf');
@@ -185,13 +217,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ theme }) => {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <a
-            href="/api/reports/export-csv"
-            download
-            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs flex items-center gap-1.5 border border-slate-700 transition"
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={downloadCsv}
+            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-bold text-xs flex items-center gap-1.5 border border-slate-700 transition"
           >
             <Download className="w-3.5 h-3.5" /> CSV
-          </a>
+          </button>
           <button
             type="button"
             disabled={busyAction !== null}

@@ -65,15 +65,20 @@ MAX_WS_CLIENTS = 5
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    if not websocket_allowed(websocket) or len(connected_clients) >= MAX_WS_CLIENTS:
+    if (
+        not websocket_allowed(websocket)
+        or len(connected_clients) >= MAX_WS_CLIENTS
+        or not await is_session_valid_durable(websocket.scope.get("session", {}))
+    ):
         await websocket.close(code=1008)
         return
     await websocket.accept()
     connected_clients.append(websocket)
     register_websocket(websocket)
     try:
-        # Send initial full state snapshot
-        await websocket.send_json({"type": "STATE_UPDATE", "data": monitor.state_cache})
+        # Send initial full state snapshot using the same safe serializer as broadcasts.
+        initial_payload = json.dumps({"type": "STATE_UPDATE", "data": monitor.state_cache}, default=str)
+        await websocket.send_text(initial_payload)
         while True:
             if not await is_session_valid_durable(websocket.scope.get("session", {})):
                 await websocket.close(code=1008, reason="Session expired or revoked")
@@ -89,23 +94,26 @@ async def websocket_endpoint(websocket: WebSocket):
             except Exception:
                 pass
     except WebSocketDisconnect:
-        if websocket in connected_clients:
-            connected_clients.remove(websocket)
-        unregister_websocket(websocket)
+        pass
     except Exception:
+        pass
+    finally:
         if websocket in connected_clients:
             connected_clients.remove(websocket)
         unregister_websocket(websocket)
 
 async def broadcast_state():
-    """Broadcasts current state cache to all connected WebSocket clients."""
+    """Broadcasts current state cache concurrently to all connected WebSocket clients."""
     if not connected_clients:
         return
     payload = json.dumps({"type": "STATE_UPDATE", "data": monitor.state_cache}, default=str)
-    for client in list(connected_clients):
-        try:
-            await asyncio.wait_for(client.send_text(payload), timeout=2.0)
-        except Exception:
+    clients = list(connected_clients)
+    results = await asyncio.gather(
+        *(asyncio.wait_for(client.send_text(payload), timeout=2.0) for client in clients),
+        return_exceptions=True,
+    )
+    for client, res in zip(clients, results):
+        if isinstance(res, Exception):
             if client in connected_clients:
                 connected_clients.remove(client)
             unregister_websocket(client)

@@ -12,7 +12,10 @@ export const OrdersView: React.FC = () => {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  const fetchData = async () => {
+  const fetchSeqRef = React.useRef(0);
+
+  const fetchData = async (activeCheck = () => true) => {
+    const seq = ++fetchSeqRef.current;
     try {
       const [ordRes, posRes] = await Promise.all([
         apiFetch('/api/orders/list'),
@@ -20,20 +23,24 @@ export const OrdersView: React.FC = () => {
       ]);
       if (!ordRes.ok || !posRes.ok) throw new Error(`Refresh failed (${!ordRes.ok ? ordRes.status : posRes.status})`);
       const [orderData, posData] = await Promise.all([ordRes.json(), posRes.json()]);
+      if (!activeCheck() || seq !== fetchSeqRef.current) return;
       setOrders(orderData);
       setClosed(posData.closed || []);
       setInterrupted(posData.interrupted || []);
       setActive(posData.active || []);
       setLoadError(null);
     } catch (e) {
-      setLoadError(e instanceof Error ? e.message : 'Unable to refresh orders and positions');
+      if (activeCheck() && seq === fetchSeqRef.current) {
+        setLoadError(e instanceof Error ? e.message : 'Unable to refresh orders and positions');
+      }
     }
   };
 
   useEffect(() => {
-    fetchData();
-    const timer = setInterval(fetchData, 3000);
-    return () => clearInterval(timer);
+    let mounted = true;
+    fetchData(() => mounted);
+    const timer = setInterval(() => fetchData(() => mounted), 3000);
+    return () => { mounted = false; clearInterval(timer); };
   }, []);
 
   const handleOrderAction = async (kind: 'pdf' | 'pdf_delete' | 'delete_15d' | 'delete_all') => {

@@ -238,15 +238,21 @@ async def run_server():
                 pass
             except Exception:
                 logger.exception("Task failed during shutdown: %s", task.get_name())
-        await release_engine_lease(AsyncSessionLocal, lease_key, owner_id)
-        async with AsyncSessionLocal() as db:
-            from sqlalchemy import select
-            record = (await db.execute(select(TradingSessionRecord).where(
-                TradingSessionRecord.session_key == session_key))).scalar_one_or_none()
-            if record is not None:
-                record.status = session_end_status
-                record.stopped_at = datetime.now(ZoneInfo("Asia/Kolkata"))
-                await db.commit()
+        try:
+            await release_engine_lease(AsyncSessionLocal, lease_key, owner_id)
+        except Exception:
+            logger.exception("Failed releasing engine lease during shutdown")
+        try:
+            async with AsyncSessionLocal() as db:
+                from sqlalchemy import select
+                record = (await db.execute(select(TradingSessionRecord).where(
+                    TradingSessionRecord.session_key == session_key))).scalar_one_or_none()
+                if record is not None:
+                    record.status = session_end_status
+                    record.stopped_at = datetime.now(ZoneInfo("Asia/Kolkata"))
+                    await db.commit()
+        except Exception:
+            logger.exception("Failed updating trading session record during shutdown")
         from src.storage.session import close_database
         await close_database()
 

@@ -17,6 +17,8 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
   const [windowEnd, setWindowEnd] = useState('09:20');
   const [version, setVersion] = useState(1);
   const [statusMsg, setStatusMsg] = useState('');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const quickUnderlyings = [
     { label: 'NIFTY', step: 50 },
@@ -26,32 +28,38 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
     { label: 'SENSEX', step: 100 }
   ];
 
-  const fetchParams = async () => {
+  const fetchParams = async (activeCheck = () => true) => {
     try {
       const res = await apiFetch('/api/settings/current');
-      if (res.ok) {
-        const d = await res.json();
-        const s = d.settings;
-        setCeAvg(s.reference_ce_avg);
-        setPeAvg(s.reference_pe_avg);
-        setLots(s.lots);
-        setSl(s.stop_loss_points);
-        setTarget(s.target_points);
-        setVersion(s.version || 1);
-        if (s.exchange) setExchange(s.exchange);
-        if (s.underlying) setUnderlying(s.underlying);
-        if (s.strike_rule) setStrikeRule(s.strike_rule);
-        if (s.strike_step) setStrikeStep(s.strike_step);
-        if (s.trigger_window_start) setWindowStart(s.trigger_window_start);
-        if (s.trigger_window_end) setWindowEnd(s.trigger_window_end);
+      if (!res.ok) {
+        if (activeCheck()) setLoadError(`Unable to load saved parameters (${res.status}).`);
+        return;
       }
+      const d = await res.json();
+      if (!activeCheck()) return;
+      const s = d.settings;
+      setCeAvg(s.reference_ce_avg);
+      setPeAvg(s.reference_pe_avg);
+      setLots(s.lots);
+      setSl(s.stop_loss_points);
+      setTarget(s.target_points);
+      setVersion(s.version || 1);
+      if (s.exchange) setExchange(s.exchange);
+      if (s.underlying) setUnderlying(s.underlying);
+      if (s.strike_rule) setStrikeRule(s.strike_rule);
+      if (s.strike_step) setStrikeStep(s.strike_step);
+      if (s.trigger_window_start) setWindowStart(s.trigger_window_start);
+      if (s.trigger_window_end) setWindowEnd(s.trigger_window_end);
+      setLoadError(null);
     } catch (e) {
-      console.error(e);
+      if (activeCheck()) setLoadError(e instanceof Error ? e.message : 'Unable to load saved parameters.');
     }
   };
 
   useEffect(() => {
-    fetchParams();
+    let active = true;
+    fetchParams(() => active);
+    return () => { active = false; };
   }, []);
 
   const handleSelectUnderlying = (name: string, step: number) => {
@@ -61,7 +69,9 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setStatusMsg('');
+    setIsSubmitting(true);
     const payload = {
       reference_ce_avg: ceAvg,
       reference_pe_avg: peAvg,
@@ -83,7 +93,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setStatusMsg(data.message);
         setVersion(data.version);
@@ -94,11 +104,13 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
           ? data.detail
           : Array.isArray(data.detail)
             ? data.detail.map((d: any) => d?.msg || JSON.stringify(d)).join('; ')
-            : 'Failed to update settings';
+            : `Failed to update settings (${res.status})`;
         alert(msg);
       }
     } catch (err: any) {
       alert('Error updating parameters: ' + err.message);
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -119,6 +131,11 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
         </div>
       </div>
 
+      {loadError && (
+        <div role="alert" className="mb-4 p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs font-semibold">
+          {loadError}
+        </div>
+      )}
       {statusMsg ? (
         <div className="mb-4 p-3 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-xs font-semibold flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4" /> {statusMsg}
@@ -246,7 +263,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
               type="number"
               step="0.5"
               value={ceAvg}
-              onChange={(e) => setCeAvg(parseFloat(e.target.value))}
+              onChange={(e) => setCeAvg(e.target.value === '' ? 0 : parseFloat(e.target.value))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
@@ -259,7 +276,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
               type="number"
               step="0.5"
               value={peAvg}
-              onChange={(e) => setPeAvg(parseFloat(e.target.value))}
+              onChange={(e) => setPeAvg(e.target.value === '' ? 0 : parseFloat(e.target.value))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
@@ -276,7 +293,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
               min="1"
               max="10"
               value={lots}
-              onChange={(e) => setLots(parseInt(e.target.value))}
+              onChange={(e) => setLots(e.target.value === '' ? 1 : parseInt(e.target.value, 10))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
@@ -289,7 +306,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
               type="number"
               step="1"
               value={sl}
-              onChange={(e) => setSl(parseFloat(e.target.value))}
+              onChange={(e) => setSl(e.target.value === '' ? 0 : parseFloat(e.target.value))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
@@ -302,7 +319,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
               type="number"
               step="1"
               value={target}
-              onChange={(e) => setTarget(parseFloat(e.target.value))}
+              onChange={(e) => setTarget(e.target.value === '' ? 0 : parseFloat(e.target.value))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
@@ -317,9 +334,10 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
 
           <button
             type="submit"
-            className="px-6 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-lg shadow-blue-500/20 transition active:scale-95 cursor-pointer"
+            disabled={isSubmitting}
+            className="px-6 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg shadow-blue-500/20 transition active:scale-95 cursor-pointer"
           >
-            Save &amp; Activate Strategy Settings
+            {isSubmitting ? 'Saving…' : 'Save & Activate Strategy Settings'}
           </button>
         </div>
       </form>

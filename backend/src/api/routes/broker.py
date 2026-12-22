@@ -133,10 +133,16 @@ async def test_connection():
         # Close only local sockets/clients; never terminate/logout the broker session (can revoke the live engine).
         stream = getattr(broker, "_market_stream", None) if broker is not None else None
         if stream is not None:
-            stream.close()
+            try:
+                stream.close()
+            except Exception:
+                pass
         http_client = getattr(broker, "_client", None) if broker is not None else None
         if http_client is not None and not http_client.is_closed:
-            await http_client.aclose()
+            try:
+                await http_client.aclose()
+            except Exception:
+                pass
 
 
 @router.get("/market-data-status")

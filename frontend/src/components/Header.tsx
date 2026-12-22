@@ -41,58 +41,76 @@ export const Header: React.FC<HeaderProps> = ({ state, isConnected, theme, onTog
   ].filter(Boolean).join(' · ') : 'Engine status unavailable';
   const readinessDetails = health?.readiness_reasons?.join(' · ') || fallbackDetails;
 
+  const [busyControl, setBusyControl] = React.useState(false);
+
   const handleTogglePause = async () => {
+    if (busyControl) return;
+    setBusyControl(true);
     const endpoint = isPaused ? '/api/control/resume' : '/api/control/pause';
     try {
       const res = await apiFetch(endpoint, { method: 'POST' });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || data.message || `Request failed (${res.status})`);
       if (data.status === 'BLOCKED') throw new Error(data.message || 'Resume blocked by safety interlock.');
       onRefresh();
     } catch (error) {
       alert(error instanceof Error ? error.message : 'Control request failed.');
+    } finally {
+      setBusyControl(false);
     }
   };
 
   const handleManualSquareOff = async () => {
+    if (busyControl) return;
     if (confirm('Attempt to close all positions tracked by the engine? Exit orders may not fill immediately.')) {
+      setBusyControl(true);
       try {
         const res = await apiFetch('/api/control/square-off', { method: 'POST' });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || data.message || `Request failed (${res.status})`);
         alert(data.message || `Square-off status: ${data.status}`);
         onRefresh();
       } catch (error) {
         alert(error instanceof Error ? error.message : 'Square-off request failed.');
+      } finally {
+        setBusyControl(false);
       }
     }
   };
 
   const handleKillSwitch = async () => {
+    if (busyControl) return;
     if (confirm('Activate the emergency kill switch? The bot will pause entries and attempt to cancel its pending entry and close tracked positions. Check the broker for confirmation.')) {
+      setBusyControl(true);
       try {
         const res = await apiFetch('/api/control/kill-switch', { method: 'POST' });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || data.message || `Request failed (${res.status})`);
         const actions = Array.isArray(data.actions) ? data.actions.join('\n') : 'No actions reported.';
         alert(`Kill switch: ${data.status}\n${actions}${data.entry_order_unresolved ? '\nEntry order remains unresolved.' : ''}${data.position_open ? '\nPosition remains open.' : ''}`);
         onRefresh();
       } catch (error) {
         alert(error instanceof Error ? error.message : 'Kill-switch request failed.');
+      } finally {
+        setBusyControl(false);
       }
     }
   };
 
   const handleResetKillSwitch = async () => {
+    if (busyControl) return;
     if (confirm('Reset emergency kill switch and restore standby?')) {
+      setBusyControl(true);
       try {
         const res = await apiFetch('/api/control/reset-kill-switch', { method: 'POST' });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || data.message || `Request failed (${res.status})`);
         alert(data.message || `Reset status: ${data.status}`);
         onRefresh();
       } catch (error) {
         alert(error instanceof Error ? error.message : 'Kill-switch reset failed.');
+      } finally {
+        setBusyControl(false);
       }
     }
   };

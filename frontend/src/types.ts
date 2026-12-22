@@ -113,6 +113,8 @@ export interface EngineHealth {
 
 export interface TelemetryState {
   window_reference?: number | null;
+  window_start?: string | null;
+  window_end?: string | null;
   fsm_state: string;
   broker_name: string;
   trade_mode: string;

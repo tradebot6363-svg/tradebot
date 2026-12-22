@@ -38,6 +38,9 @@ state_cache: Dict[str, Any] = {
 }
 
 
+_pending_persist_tasks: set[asyncio.Task] = set()
+
+
 def append_event_log(level: str, category: str, event_name: str, message: str) -> None:
     """Adds to the in-memory journal (newest first) and persists to the DB when a loop is running."""
     entry = {
@@ -50,7 +53,9 @@ def append_event_log(level: str, category: str, event_name: str, message: str) -
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    loop.create_task(_persist(level, category, event_name, message))
+    task = loop.create_task(_persist(level, category, event_name, message))
+    _pending_persist_tasks.add(task)
+    task.add_done_callback(_pending_persist_tasks.discard)
 
 
 async def _persist(level: str, category: str, event_name: str, message: str) -> None:

@@ -9,12 +9,20 @@ interface DecisionJournalProps {
 
 export const DecisionJournal: React.FC<DecisionJournalProps> = ({ logs }) => {
   const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   const handleClear = async () => {
     if (!window.confirm('Clear Decision Journal & Audit logs? (Logs also auto-delete after 15 days.)')) return;
     setClearing(true);
+    setClearError(null);
     try {
-      await apiFetch('/api/monitor/events/clear', { method: 'POST' });
+      const res = await apiFetch('/api/monitor/events/clear', { method: 'POST' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setClearError(data.detail || `Failed to clear logs (${res.status})`);
+      }
+    } catch (err) {
+      setClearError(err instanceof Error ? err.message : 'Unable to clear logs');
     } finally {
       setClearing(false);
     }
@@ -45,6 +53,7 @@ export const DecisionJournal: React.FC<DecisionJournalProps> = ({ logs }) => {
           </button>
         </div>
       </div>
+      {clearError && <div role="alert" className="mb-3 rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-1.5 text-xs text-rose-300">{clearError}</div>}
 
       <div className="space-y-2 max-h-56 overflow-y-auto custom-scrollbar font-mono text-xs">
         {logs && logs.length > 0 ? (
