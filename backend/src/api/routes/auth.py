@@ -49,8 +49,10 @@ async def login(payload: LoginPayload, request: Request):
     return {"authenticated": True, "username": global_settings.ADMIN_USERNAME, "csrf_token": new_csrf}
 
 @router.get("/me")
-async def me(request: Request):
+async def me(request: Request, optional: bool = False):
     if not await is_session_valid_durable(request.session):
+        if optional:
+            return {"authenticated": False}
         raise HTTPException(status_code=401, detail="Authentication required")
     return {"authenticated": True, "username": request.session.get("username", "admin"), "csrf_token": request.session.get("csrf_token")}
 

@@ -30,8 +30,9 @@ export function App() {
     (async () => {
       try {
         await refreshCsrf();
-        const response = await fetch('/api/auth/me', { credentials: 'include' });
-        if (active) setAuthStatus(response.ok ? 'authenticated' : 'anonymous');
+        const response = await fetch('/api/auth/me?optional=1', { credentials: 'include' });
+        const data = response.ok ? await response.json().catch(() => ({})) : {};
+        if (active) setAuthStatus(data?.authenticated ? 'authenticated' : 'anonymous');
       } catch { if (active) setAuthStatus('anonymous'); }
     })();
     const onUnauthorized = () => setAuthStatus('anonymous');
