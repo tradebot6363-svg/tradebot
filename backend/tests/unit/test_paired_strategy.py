@@ -14,6 +14,7 @@ from tests.unit.test_multi_strike import T
 
 
 def selector(offsets=(50, 0, -50), **kwargs):
+    kwargs.setdefault("opposite_confirmation_max_age_seconds", D(5))
     def slots(side):
         return [StrikeSlot(side, o, D(139)) for o in offsets]
     cfg = StrikePoolConfig(slots(Side.CE), slots(Side.PE), strategy_version="paired_v1", **kwargs)

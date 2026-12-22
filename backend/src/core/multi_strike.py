@@ -67,7 +67,7 @@ class StrikePoolConfig:
     # PDF page 2 decision matrix: the traded side and at least one opposite-side
     # strike must each satisfy their conditions for confirm_ticks consecutive ticks.
     dual_confirmation: bool = True
-    opposite_confirmation_max_age_seconds: Decimal = Decimal("5.0")
+    opposite_confirmation_max_age_seconds: Decimal = Decimal("10.0")
 
     strategy_version: str = "legacy"
 
