@@ -30,12 +30,16 @@ class TradingScheduler:
         """
         Schedules a daily recurring task at 'HH:MM' IST on Monday-Friday.
         """
-        hour, minute = map(int, time_str.split(":"))
+        parts = [int(p) for p in time_str.split(":")]
+        if len(parts) not in (2, 3):
+            raise ValueError(f"Invalid time format: {time_str!r}; expected 'HH:MM' or 'HH:MM:SS'")
+        hour, minute = parts[0], parts[1]
+        second = parts[2] if len(parts) == 3 else 0
         trigger = CronTrigger(
             day_of_week="mon-fri",
             hour=hour,
             minute=minute,
-            second=0,
+            second=second,
             timezone=IST
         )
         job = self._scheduler.add_job(

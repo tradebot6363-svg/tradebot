@@ -862,7 +862,7 @@ class TradingEngine:
                         risk.current_stop_loss, risk.target_price = D(row.current_stop_loss), D(row.target_price)
                         risk.highest_ltp_seen = D(row.highest_ltp_seen)
                         risk.is_trailing_active = risk.current_stop_loss > D(row.entry_price) - risk.stop_loss_points
-                        sl_row = await OrderRepository.find_open_sl(s, now.date().isoformat(), row.symbol)
+                        sl_row = await OrderRepository.find_open_sl(s, row.trading_date, row.symbol)
                         sl = PlacedOrder(sl_row.broker_order_id, sl_row.id, BrokerOrderStatus.TRIGGER_PENDING) if sl_row and sl_row.broker_order_id else None
                         entry_order = await s.get(Order, row.entry_order_id) if row.entry_order_id else None
                         recovered_window_end = (entry_order.trigger_window_end if entry_order and entry_order.trigger_window_end
@@ -884,9 +884,10 @@ class TradingEngine:
                                  f"{row.symbol} qty={row.quantity} @ {row.entry_price}")
                     ctx.params = dict(params)
                     self.guard.seed(rec["entries_today"], position_open=bool(ctx.positions), window_traded=True)
-                    self._advance(BotState.EVALUATING_TRIGGERS)
-                    self.fsm.transition_to(BotState.ORDER_SUBMITTED, reason="Adopting recovered positions")
-                    self.fsm.transition_to(BotState.POSITION_ACTIVE, reason="Recovered positions adopted")
+                    if self.fsm.current_state != BotState.POSITION_ACTIVE:
+                        self._advance(BotState.EVALUATING_TRIGGERS)
+                        self.fsm.transition_to(BotState.ORDER_SUBMITTED, reason="Adopting recovered positions")
+                        self.fsm.transition_to(BotState.POSITION_ACTIVE, reason="Recovered positions adopted")
                 elif status == "RECONCILED_FLAT":
                     self.guard.seed(rec["entries_today"], position_open=False, window_traded=window_traded)
                 else:
@@ -1392,6 +1393,7 @@ class TradingEngine:
             signal = ExecutionSignal(signal.instrument_side, signal.symbol, q.ltp, signal.timestamp, signal.reason)
         # Risk checks and database calls can cross the cutoff while awaiting I/O.
         if not self.arbiter.is_within_window(self.clock.now().strftime("%H:%M:%S")):
+            self.selector.on_entry_rejected(signal.symbol)
             self.arbiter.seal_window()
             self.log("WARNING", "STRATEGY", "ENTRY_WINDOW_EXPIRED", "Entry suppressed because the window has ended.")
             return
@@ -1410,6 +1412,7 @@ class TradingEngine:
                 await self._notify(f"TradeBot: entry outcome UNKNOWN for {signal.symbol}; reconciliation required")
                 return
             if not self.arbiter.is_within_window(self.clock.now().strftime("%H:%M:%S")):
+                self.selector.on_entry_rejected(signal.symbol)
                 self.arbiter.seal_window()
                 self.fsm.transition_to(BotState.MONITORING_EOD, reason="Entry window ended before submission")
                 self.log("WARNING", "EXECUTION", "ENTRY_WINDOW_EXPIRED", f"{signal.symbol}: no further entry attempts after window end.")
@@ -1508,11 +1511,15 @@ class TradingEngine:
         pos = ActivePosition(row.id, pend.instrument, qty, D(entry), now, risk, entry_ref=row.id,
                              initial_qty=qty, last_ltp=D(entry),
                              window_end_at=datetime.combine(now.date(), _t(self.arbiter.window_end), tzinfo=IST))
-        pos.sl_order = await self.om.place_exchange_stop_loss(
-            s, now.date().isoformat(), row.id, pos.symbol, qty, risk.current_stop_loss,
-            ctx.params.get("exchange", "NFO"), tick=pend.instrument.tick_size)
         ctx.position, ctx.pending = pos, None
         self.fsm.transition_to(BotState.POSITION_ACTIVE, reason="Entry filled")
+        try:
+            pos.sl_order = await self.om.place_exchange_stop_loss(
+                s, now.date().isoformat(), row.id, pos.symbol, qty, risk.current_stop_loss,
+                ctx.params.get("exchange", "NFO"), tick=pend.instrument.tick_size)
+        except Exception as exc:
+            pos.sl_order = None
+            self.log("CRITICAL", "RISK", "SL_ORDER_FAILED", f"{pos.symbol}: exchange SL raised ({type(exc).__name__}); relying on software SL.")
         self.log("INFO", "EXECUTION", "ORDER_FILLED",
                  f"{pos.symbol} x{qty} @ {entry} | SL {risk.current_stop_loss} | target {risk.target_price} | "
                  f"exchange SL: {'placed' if pos.sl_order else 'FAILED - software SL only'}")
@@ -1648,6 +1655,35 @@ class TradingEngine:
                         self.log("CRITICAL", "EXECUTION", "SL_CANCEL_UNCONFIRMED",
                                  f"{pos.symbol}: cancel_ack={cancel_ack}, broker SL state={sl_state.status.value}; exit postponed to prevent double-sell.")
                         return False
+                    if sl_state.filled_qty and sl_state.filled_qty > 0:
+                        if sl_state.filled_qty >= pos.qty and sl_state.average_price and sl_state.average_price > 0:
+                            await self._finalize_exit(now, sl_state.average_price, "EXCHANGE_SL", pos)
+                            return True
+                        sl_cum_qty, sl_cum_avg = await FillRepository.cumulative_for_order(s, pos.sl_order.db_id)
+                        if sl_cum_qty > 0 and sl_cum_avg > 0:
+                            account_key = self._account_key()
+                            prior_qty, _ = await PositionRepository.exit_allocation_basis(
+                                s, pos.db_id, self.settings.BROKER_TYPE, account_key, pos.sl_order.broker_order_id)
+                            delta_qty = max(0, sl_cum_qty - prior_qty)
+                            if delta_qty > pos.qty:
+                                self._lock_uncertain_fill(pos.symbol, pos.db_id)
+                                return False
+                            if delta_qty > 0:
+                                position_row = await s.get(Position, pos.db_id)
+                                initial_qty = int((position_row.initial_quantity if position_row else None) or pos.qty)
+                                fee = partial_exit_charges(
+                                    pos.entry_price, sl_cum_avg, delta_qty, initial_qty,
+                                    self.settings.paper_engine, first_fill_for_exit_order=(prior_qty == 0),
+                                ).total
+                                applied = await PositionRepository.apply_exit_cumulative(
+                                    s, pos.db_id, self.settings.BROKER_TYPE, account_key,
+                                    pos.sl_order.broker_order_id, sl_cum_qty, sl_cum_avg, now, fee,
+                                )
+                                if applied:
+                                    pos.qty -= applied
+                            if pos.qty <= 0:
+                                await self._finalize_exit(now, sl_cum_avg, "EXCHANGE_SL", pos)
+                                return True
                     pos.sl_order = None
                 placed = await self.om.place_exit(s, now.date().isoformat(), pos.entry_ref, pos.symbol,
                                                   pos.qty, exchange, reason, quote.bid,
@@ -1677,19 +1713,20 @@ class TradingEngine:
                     # First stop the still-working exit. Never submit a replacement while its status is uncertain.
                     cancel_ok = await self.om.cancel(s, placed)
                     terminal = await self.om.sync_order(s, placed, now)
-                    if not cancel_ok or terminal.status not in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.COMPLETE, BrokerOrderStatus.REJECTED):
+                    if terminal.status == BrokerOrderStatus.COMPLETE:
+                        if not terminal.average_price or terminal.average_price <= 0 or terminal.filled_qty != pos.qty:
+                            self._lock_uncertain_fill(pos.symbol, pos.db_id)
+                            return False
+                        await self._finalize_exit(now, terminal.average_price, reason, pos)
+                        return True
+                    if not cancel_ok or terminal.status not in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
                         self.log("CRITICAL", "EXECUTION", "EXIT_UNCONFIRMED", f"{pos.symbol}: exit cancellation/status unconfirmed; position remains locked.")
                         return False
                     # The exit may have partially filled before cancellation. Persist the
                     # newly reported cumulative fill exactly once before reconciling residuals.
                     cumulative_qty, cumulative_avg = await FillRepository.cumulative_for_order(s, placed.db_id)
                     if cumulative_qty > 0 and cumulative_avg > 0:
-                        account_key = (
-                            getattr(self.settings, "ANGELONE_CLIENT_ID", "")
-                            or getattr(self.settings, "KOTAKNEO_UCC", "")
-                            or getattr(self.settings, "KITE_USER_ID", "")
-                            or "paper-account"
-                        )
+                        account_key = self._account_key()
                         prior_qty, prior_value = await PositionRepository.exit_allocation_basis(
                             s, pos.db_id, self.settings.BROKER_TYPE, account_key, placed.broker_order_id)
                         delta_qty = max(0, cumulative_qty - prior_qty)
@@ -1753,6 +1790,16 @@ class TradingEngine:
         finally:
             if pos is not None:
                 pos.exiting = False
+
+    def _account_key(self) -> str:
+        broker = str(getattr(self.settings, "BROKER_TYPE", "")).upper()
+        if broker == "ANGELONE":
+            return getattr(self.settings, "ANGELONE_CLIENT_ID", "") or "paper-account"
+        if broker == "KOTAKNEO":
+            return getattr(self.settings, "KOTAKNEO_UCC", "") or "paper-account"
+        if broker == "KITE":
+            return getattr(self.settings, "KITE_USER_ID", "") or "paper-account"
+        return "paper-account"
 
     async def _restore_sl(self, s, now: datetime, pos: ActivePosition, exchange: str) -> None:
         if pos.sl_order is not None:

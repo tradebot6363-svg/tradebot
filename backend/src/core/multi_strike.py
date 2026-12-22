@@ -67,7 +67,7 @@ class StrikePoolConfig:
     # PDF page 2 decision matrix: the traded side and at least one opposite-side
     # strike must each satisfy their conditions for confirm_ticks consecutive ticks.
     dual_confirmation: bool = True
-    opposite_confirmation_max_age_seconds: Decimal = Decimal("3.0")
+    opposite_confirmation_max_age_seconds: Decimal = Decimal("5.0")
 
     strategy_version: str = "legacy"
 
@@ -299,10 +299,12 @@ class MultiStrikeSelector:
         bias = self.direction()
         for side, slots in ((InstrumentSide.CE, self.config.ce_slots), (InstrumentSide.PE, self.config.pe_slots)):
             levels = [self.trigger_level(slot) for slot in slots if slot.enabled]
-            if not self.guard.window_traded and levels and (spot > max(levels) if side == InstrumentSide.CE else spot < min(levels)):
+            if not self.guard.window_traded and levels and (self.spot_ltp > max(levels) if side == InstrumentSide.CE else self.spot_ltp < min(levels)):
                 self.aborted_sides.add(side)
         for symbol, slot in self._by_symbol.items():
-            if bias != self._last_bias or not self.level_reached(slot):
+            aligned = (bias == BiasDirection.BULLISH and slot.side == InstrumentSide.CE) or \
+                      (bias == BiasDirection.BEARISH and slot.side == InstrumentSide.PE)
+            if bias != self._last_bias or (aligned and not self.level_reached(slot)):
                 self._engines[symbol].reset_confirmations()
         if bias != self._last_bias:
             self._opposite_confirms.clear()
@@ -440,7 +442,8 @@ class MultiStrikeSelector:
                 return None
         decision = self.guard.can_enter(now)
         if not decision.allowed:
-            self._status[symbol] = f"BLOCKED: {decision.reason}"
+            if symbol != self.winner_symbol:
+                self._status[symbol] = f"BLOCKED: {decision.reason}"
             return None
 
         signal = ExecutionSignal(
@@ -485,6 +488,7 @@ class MultiStrikeSelector:
     def on_window_replaced(self) -> None:
         """Reset signal/confirmation streaks cleanly when a new trigger window replaces the prior one."""
         self.winner_symbol = None
+        self.aborted_sides.clear()
         self._opposite_confirms.clear()
         self._opposite_confirmation_counts.clear()
         self._opposite_confirmation_at.clear()

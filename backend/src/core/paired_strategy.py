@@ -88,8 +88,7 @@ class PairedSelector(MultiStrikeSelector):
                 for s in slots:
                     q = quotes[s.symbol]
                     previous = self.last_seen.get(s.symbol)
-                    if previous and (q.observed_at < previous[0] or
-                                     (q.observed_at == previous[0] and q.ltp != previous[1])):
+                    if previous and q.observed_at < previous[0]:
                         reason = "inconsistent broker timestamp"
                     if s.symbol not in self.opens and q.open is None:
                         reason = "official open unavailable"
@@ -119,8 +118,7 @@ class PairedSelector(MultiStrikeSelector):
                 return False, f"Quote outside freshness window: {name}"
             if name != "spot":
                 previous = self.last_seen.get(name)
-                if previous and (quote.observed_at < previous[0] or
-                                 (quote.observed_at == previous[0] and quote.ltp != previous[1])):
+                if previous and quote.observed_at < previous[0]:
                     return False, f"Inconsistent quote timestamp: {name}"
         direction = self.direction(spot.ltp)
         expected = BiasDirection.BULLISH if slot.side == InstrumentSide.CE else BiasDirection.BEARISH
@@ -186,8 +184,14 @@ class PairedSelector(MultiStrikeSelector):
             slots = (candidate, other)
             symbols = [s.symbol for s in slots if s.symbol]
             problem = None
+            clear_legs = False
             if any(not s.resolved or not s.symbol for s in slots):
                 problem = f"Pair offset {offset}: contract unresolved"
+                clear_legs = True
+            elif any(not (q := quotes.get(s.symbol)) or not q.observed_at or not _positive_finite(q.ltp)
+                     or (q.open is not None and not _positive_finite(q.open)) for s in slots):
+                problem = f"Pair offset {offset}: waiting for fresh quotes"
+                clear_legs = True
             elif any(not fresh(quotes.get(s.symbol), age_limit) for s in slots):
                 problem = f"Pair offset {offset}: waiting for fresh quotes"
             elif abs((quotes[candidate.symbol].observed_at - quotes[other.symbol].observed_at).total_seconds()) > age_limit:
@@ -196,7 +200,7 @@ class PairedSelector(MultiStrikeSelector):
                 for symbol in symbols:
                     q = quotes[symbol]
                     prior = self.last_seen.get(symbol)
-                    if prior and (q.observed_at < prior[0] or (q.observed_at == prior[0] and q.ltp != prior[1])):
+                    if prior and q.observed_at < prior[0]:
                         problem = f"Pair offset {offset}: inconsistent broker timestamp: {symbol}"
                         break
             if not problem:
@@ -208,7 +212,13 @@ class PairedSelector(MultiStrikeSelector):
                     problem = f"Pair offset {offset}: waiting for official opens"
             if problem:
                 for symbol in symbols:
-                    self.legs.pop(symbol, None)
+                    if clear_legs:
+                        self.legs.pop(symbol, None)
+                    else:
+                        leg = self.legs.get(symbol)
+                        if leg is not None:
+                            leg.count = 0
+                            leg.timestamp = None
                     self.rows.pop(symbol, None)
                     self._status[symbol] = problem
                 decisions.append(problem)
@@ -221,7 +231,7 @@ class PairedSelector(MultiStrikeSelector):
                 op, avg = self.opens[sym], slot.average
                 leg = self.legs.setdefault(sym, Leg())
                 if leg.timestamp and (q.observed_at < leg.timestamp or (q.observed_at-leg.timestamp).total_seconds() > age_limit):
-                    leg = self.legs[sym] = Leg()
+                    leg.count = 0
                 new = sym in new_symbols
                 if slot is candidate:
                     first, second = op < avg, q.ltp > op and q.ltp >= avg

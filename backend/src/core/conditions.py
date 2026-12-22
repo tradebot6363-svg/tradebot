@@ -77,20 +77,6 @@ class ConditionEngine:
         Deduplicates identical LTP values from cached WebSocket ticks to prevent
         a single real tick polled multiple times from counting as multiple confirmations.
         """
-        # --- Tick deduplication: skip if LTP hasn't changed since last eval ---
-        if self._last_tick_ltp is not None and ltp == self._last_tick_ltp:
-            # Return current state without incrementing confirmation counter
-            return ConditionState(
-                instrument_side=self.instrument_side,
-                open_price=self.open_price or Decimal("0.0"),
-                current_ltp=ltp,
-                user_average=self.user_average,
-                reference_price=self.reference_price,
-                consecutive_confirmations=self._consecutive_count,
-                is_triggered=self._consecutive_count >= self.required_confirmations,
-                reason=f"Duplicate tick {ltp} skipped ({self._consecutive_count}/{self.required_confirmations})"
-            )
-        self._last_tick_ltp = ltp
         if self.open_price is None:
             return ConditionState(
                 instrument_side=self.instrument_side,
@@ -113,6 +99,23 @@ class ConditionEngine:
                 reference_price=self.reference_price,
                 reason="NEUTRAL bias: no-trade"
             )
+
+        # --- Tick deduplication: skip if LTP hasn't changed since last eval ---
+        if self._last_tick_ltp is not None and ltp == self._last_tick_ltp:
+            # Return current state without incrementing confirmation counter
+            return ConditionState(
+                instrument_side=self.instrument_side,
+                open_price=self.open_price,
+                current_ltp=ltp,
+                user_average=self.user_average,
+                reference_price=self.reference_price,
+                cond1_passed=getattr(self, "_last_cond1", False),
+                cond2_passed=getattr(self, "_last_cond2", False),
+                consecutive_confirmations=self._consecutive_count,
+                is_triggered=self._consecutive_count >= self.required_confirmations,
+                reason=f"Duplicate tick {ltp} skipped ({self._consecutive_count}/{self.required_confirmations})"
+            )
+        self._last_tick_ltp = ltp
 
         # Check alignment with Market Bias
         is_aligned = (
@@ -155,12 +158,15 @@ class ConditionEngine:
         else:
             self._consecutive_count = 0
 
+        self._last_cond1 = cond1_passed
+        self._last_cond2 = cond2_passed
         is_triggered = self._consecutive_count >= self.required_confirmations
 
+        op_sym = ">" if is_aligned else "<"
         reason = (
             f"Qualified ({self._consecutive_count}/{self.required_confirmations} ticks)"
             if is_triggered
-            else f"C1(Open>{self.reference_price})={cond1_passed}, C2(LTP>{self.user_average})={cond2_passed}"
+            else f"C1(Open{op_sym}{self.reference_price})={cond1_passed}, C2(LTP{op_sym}{self.user_average})={cond2_passed}"
         )
 
         return ConditionState(

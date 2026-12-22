@@ -44,7 +44,7 @@ class DynamicPositionRiskManager:
         self.stop_loss_points = stop_loss_points
         self.target_points = target_points
         
-        self.current_stop_loss = entry_price - stop_loss_points
+        self.current_stop_loss = max(Decimal("0"), entry_price - stop_loss_points)
         self.exchange_stop_loss = self.current_stop_loss
         self.target_price = entry_price + target_points
         

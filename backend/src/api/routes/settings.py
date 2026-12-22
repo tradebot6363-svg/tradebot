@@ -171,6 +171,7 @@ async def _update_settings(payload, persist_db, lock_held=False):
     if engine and callable(getattr(engine, "pair_edits_blocked", None)) and engine.pair_edits_blocked():
         raise HTTPException(409, "Settings require a flat, reconciled engine")
     pool_payload = strikes._to_dict(strikes.pool_config, storage=True)
+    pool_payload["strategy_version"] = "paired_v1"
     pool_payload["ce_default_average"] = proposed["reference_ce_avg"]
     pool_payload["pe_default_average"] = proposed["reference_pe_avg"]
     pool_payload["strike_step"] = proposed["strike_step"]

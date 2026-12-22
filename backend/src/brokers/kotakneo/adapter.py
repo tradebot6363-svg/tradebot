@@ -437,7 +437,7 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                     return []
 
         parsed, token_map = await asyncio.to_thread(_parse_kotak_csv, csv_text, segment, exchange)
-        self._symbol_token_map = token_map
+        self._symbol_token_map.update(token_map)
         self._instruments_cache = parsed
         self._instruments_loaded_on = date.today()
         self._instruments_exchange = exchange
@@ -571,8 +571,7 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                 _to_int(row.get("cfSellQty")) + _to_int(row.get("flSellQty"))
             )
             if net_qty == 0 and row.get("qty") not in (None, "", "0", 0):
-                # Fallback if broker sends net qty explicitly
-                pass
+                net_qty = _to_int(row.get("qty"))
             avg_px = _to_decimal(row.get("buyAmt"), Decimal("0")) or Decimal("0")
             if net_qty > 0 and _to_int(row.get("flBuyQty")) + _to_int(row.get("cfBuyQty")) > 0:
                 total_buy_qty = _to_int(row.get("cfBuyQty")) + _to_int(row.get("flBuyQty"))
@@ -698,7 +697,7 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
             logger.error("Cannot modify Kotak Neo order %s: missing order metadata.", order_id)
             return False
 
-        pt = "SL" if (trigger_price is not None and price is not None) else ("SL-M" if trigger_price is not None else meta.get("pt", "L"))
+        pt = "SL" if (trigger_price is not None and price is not None) else (meta.get("pt", "SL-M") if trigger_price is not None else meta.get("pt", "L"))
         jdata = {
             "am": "NO",
             "dq": "0",

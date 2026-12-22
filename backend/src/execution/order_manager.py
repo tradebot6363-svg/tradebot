@@ -185,7 +185,11 @@ class OrderExecutionManager:
             return False
         trigger = round_to_tick(new_sl_price, tick)
         limit = max(tick, round_to_tick(trigger - limit_buffer, tick))
-        ok = await self.broker.modify_order(order_id=sl_order.broker_order_id, price=limit, trigger_price=trigger)
+        try:
+            ok = await self.broker.modify_order(order_id=sl_order.broker_order_id, price=limit, trigger_price=trigger)
+        except Exception as exc:
+            logger.warning("Exchange SL %s modify failed (%s)", sl_order.broker_order_id, type(exc).__name__)
+            return False
         if ok:
             from sqlalchemy import update
             await session.execute(update(Order).where(Order.id == sl_order.db_id).values(limit_price=limit, trigger_price=trigger))
@@ -224,7 +228,12 @@ class OrderExecutionManager:
                   BrokerOrderStatus.REJECTED: "REJECTED", BrokerOrderStatus.TRIGGER_PENDING: "TRIGGER_PENDING",
                   BrokerOrderStatus.PARTIALLY_FILLED: "PARTIALLY_FILLED", BrokerOrderStatus.UNKNOWN: "UNKNOWN"
                   }.get(info.status, "SUBMITTED")
-        await OrderRepository.update_order_status(session, placed.db_id, mapped, error_msg=info.message if mapped == "REJECTED" else None)
+        await OrderRepository.update_order_status(
+            session, placed.db_id, mapped,
+            error_msg=info.message if mapped == "REJECTED" else None,
+            filled_quantity=info.filled_qty if info.filled_qty else None,
+            average_fill_price=info.average_price if info.average_price is not None else None,
+        )
         if info.filled_qty and info.average_price is not None:
             await FillRepository.save_cumulative_delta(session, placed.db_id, now, info.filled_qty, info.average_price)
         if info.status == BrokerOrderStatus.COMPLETE:

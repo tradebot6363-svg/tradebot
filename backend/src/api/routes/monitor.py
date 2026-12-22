@@ -41,7 +41,7 @@ state_cache: Dict[str, Any] = {
 def append_event_log(level: str, category: str, event_name: str, message: str) -> None:
     """Adds to the in-memory journal (newest first) and persists to the DB when a loop is running."""
     entry = {
-        "timestamp": datetime.now(IST).strftime("%H:%M:%S"),
+        "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
         "level": level, "category": category, "event_name": event_name, "message": message,
     }
     state_cache["event_journal"].insert(0, entry)

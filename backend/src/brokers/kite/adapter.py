@@ -32,6 +32,7 @@ class KiteBrokerAdapter(IBrokerAdapter):
     ):
         self.api_key = api_key
         self.api_secret = api_secret
+        self.user_id = user_id
         self.kite = KiteConnect(api_key=api_key)
         self.auth = KiteAuthenticator(api_key, api_secret, user_id, password, totp_key, access_token)
         self.access_token: Optional[str] = None
@@ -200,13 +201,16 @@ class KiteBrokerAdapter(IBrokerAdapter):
             symbol = keys.get(key)
             if symbol is None or row.get("last_price") is None:
                 continue
+            ltp_val = Decimal(str(row["last_price"]))
+            if ltp_val <= 0:
+                continue
             ohlc = row.get("ohlc") or {}
             depth = row.get("depth") or {}
             bids, asks = depth.get("buy") or [], depth.get("sell") or []
             open_px = Decimal(str(ohlc.get("open") or 0))
             out[symbol] = Quote(
                 symbol=symbol,
-                ltp=Decimal(str(row["last_price"])),
+                ltp=ltp_val,
                 open=open_px if open_px > 0 else None,
                 observed_at=quote_timestamp(row.get("timestamp")),
                 bid=Decimal(str(bids[0]["price"])) if bids and bids[0].get("price") else None,
@@ -224,7 +228,10 @@ class KiteBrokerAdapter(IBrokerAdapter):
                 status = {"COMPLETE": BrokerOrderStatus.COMPLETE, "REJECTED": BrokerOrderStatus.REJECTED,
                     "CANCELLED": BrokerOrderStatus.CANCELLED, "TRIGGER PENDING": BrokerOrderStatus.TRIGGER_PENDING,
                     "PARTIAL": BrokerOrderStatus.PARTIALLY_FILLED, "PARTIALLY FILLED": BrokerOrderStatus.PARTIALLY_FILLED,
-                    "OPEN": BrokerOrderStatus.OPEN}.get(raw, BrokerOrderStatus.UNKNOWN)
+                    "OPEN": BrokerOrderStatus.OPEN, "OPEN PENDING": BrokerOrderStatus.OPEN,
+                    "VALIDATION PENDING": BrokerOrderStatus.OPEN, "PUT ORDER REQ RECEIVED": BrokerOrderStatus.OPEN,
+                    "MODIFY PENDING": BrokerOrderStatus.OPEN, "CANCEL PENDING": BrokerOrderStatus.OPEN,
+                    "AMO REQ RECEIVED": BrokerOrderStatus.OPEN}.get(raw, BrokerOrderStatus.UNKNOWN)
                 side = BrokerOrderSide.BUY if str(row.get("transaction_type", "BUY")).upper() == "BUY" else BrokerOrderSide.SELL
                 avg = row.get("average_price")
                 trigger = row.get("trigger_price")
@@ -254,6 +261,12 @@ class KiteBrokerAdapter(IBrokerAdapter):
             "PARTIAL": BrokerOrderStatus.PARTIALLY_FILLED,
             "PARTIALLY FILLED": BrokerOrderStatus.PARTIALLY_FILLED,
             "OPEN": BrokerOrderStatus.OPEN,
+            "OPEN PENDING": BrokerOrderStatus.OPEN,
+            "VALIDATION PENDING": BrokerOrderStatus.OPEN,
+            "PUT ORDER REQ RECEIVED": BrokerOrderStatus.OPEN,
+            "MODIFY PENDING": BrokerOrderStatus.OPEN,
+            "CANCEL PENDING": BrokerOrderStatus.OPEN,
+            "AMO REQ RECEIVED": BrokerOrderStatus.OPEN,
         }.get(raw, BrokerOrderStatus.UNKNOWN)
         avg = last.get("average_price")
         return OrderStatusInfo(

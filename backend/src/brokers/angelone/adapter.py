@@ -156,7 +156,6 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
             return self._instruments_cache
         self._instruments_cache = []
         self._instruments_exchange = None
-        self._symbol_token_map.clear()
 
         from config.settings import BASE_DIR
         cache_path = BASE_DIR / "data" / "angel_instruments_cache.json"
@@ -579,7 +578,7 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
         for row in (book or {}).get("data") or []:
             if str(row.get("orderid")) != str(order_id):
                 continue
-            raw = str(row.get("orderstatus") or row.get("status") or "").lower()
+            raw = str(row.get("orderstatus") or row.get("status") or "").strip().lower()
             if raw == "complete":
                 status = BrokerOrderStatus.COMPLETE
             elif raw in ("partial", "partially filled", "partially executed"):
@@ -588,10 +587,13 @@ class AngelOneBrokerAdapter(IBrokerAdapter):
                 status = BrokerOrderStatus.REJECTED
             elif raw in ("cancelled", "canceled"):
                 status = BrokerOrderStatus.CANCELLED
-            elif "trigger pending" in raw:
+            elif "trigger pending" in raw or "after market order req received" in raw:
                 status = BrokerOrderStatus.TRIGGER_PENDING
-            else:
+            elif raw in ("open", "pending", "open pending", "validation pending",
+                         "put order req received", "modify pending", "cancel pending"):
                 status = BrokerOrderStatus.OPEN
+            else:
+                status = BrokerOrderStatus.UNKNOWN
             avg = row.get("averageprice")
             return OrderStatusInfo(
                 order_id=str(order_id),

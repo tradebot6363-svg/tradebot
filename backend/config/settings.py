@@ -15,7 +15,7 @@ class SystemConfig(BaseSettings):
     timezone: str = "Asia/Kolkata"
     data_directory: str = "./data"
     ticks_storage_directory: str = "./data/ticks"
-    stale_feed_timeout_seconds: float = 3.0
+    stale_feed_timeout_seconds: float = 5.0
     reconnect_backoff_base_seconds: float = 1.5
     max_reconnect_attempts: int = 10
 

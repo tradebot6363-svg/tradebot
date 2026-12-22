@@ -159,56 +159,62 @@ async def replay_broker_trade_history(session_factory, broker, *, broker_name: s
                 order = (await db.execute(select(Order).where(
                     Order.broker_order_id == event.broker_order_id).with_for_update()
                 )).scalar_one_or_none()
-                if order is not None:
-                    payload = json.loads(event.payload_json)
-                    qty = int(payload.get("filled_quantity") or payload.get("filledshares") or 0)
-                    price_raw = payload.get("fill_price") or payload.get("fillprice") or payload.get("average_price") or payload.get("averageprice") or "0"
-                    price = Decimal(str(price_raw))
-                    if qty <= 0 or price <= 0:
-                        event.processing_error = "Fill quantity or price is unavailable"
-                        continue
-                    trade_fill = Fill(
-                        order_id=order.id, broker_fill_id=event.broker_trade_id,
-                        broker_name=broker_name, account_key=account_key,
-                        fill_time=event.occurred_at, filled_quantity=qty, fill_price=price,
-                        side=order.side, product_type=payload.get("product_type") or payload.get("product") or "UNKNOWN",
-                        charge_source="PROVISIONAL",
-                    )
-                    db.add(trade_fill)
-                    old_qty = int(order.filled_quantity or 0)
-                    new_qty = min(order.quantity, old_qty + qty)
-                    order.average_fill_price = price if old_qty == 0 else (
-                        (Decimal(order.average_fill_price or price) * old_qty + price * qty)
-                        / new_qty
-                    )
-                    order.filled_quantity = new_qty
-                    if order.order_purpose == "EXIT":
-                        pos = (await db.execute(select(Position).where(
-                            Position.exit_order_id == order.id).with_for_update())).scalar_one_or_none()
-                        if pos is not None:
-                            existing_alloc = await db.execute(select(PositionExitAllocation.id).where(
-                                PositionExitAllocation.broker_name == broker_name,
-                                PositionExitAllocation.account_key == account_key,
-                                PositionExitAllocation.broker_trade_id == event.broker_trade_id))
-                            if existing_alloc.scalar_one_or_none() is None:
-                                if qty > int(pos.quantity):
-                                    event.processing_error = "Exit fill exceeds confirmed residual quantity"
-                                    continue
-                                gross = (price - Decimal(pos.entry_price)) * qty
-                                db.add(PositionExitAllocation(
-                                    position_id=pos.id, broker_name=broker_name, account_key=account_key,
-                                    broker_trade_id=event.broker_trade_id, quantity=qty, fill_price=price,
-                                    charges=Decimal("0"), realized_gross=gross, realized_net=gross,
-                                    occurred_at=event.occurred_at,
-                                ))
-                                pos.quantity -= qty
-                                pos.gross_pnl = Decimal(pos.gross_pnl or 0) + gross
-                                pos.net_pnl = Decimal(pos.net_pnl or 0) + gross
-                                if pos.quantity == 0:
-                                    pos.status = "CLOSED"
-                                    pos.exit_price = price
-                                    pos.exit_time = event.occurred_at
-                                    pos.exit_reason = "BROKER_FILLED_EXIT"
+                if order is None:
+                    event.processing_error = "Order not found for broker fill"
+                    continue
+                payload = json.loads(event.payload_json)
+                qty = int(payload.get("filled_quantity") or payload.get("filledshares") or 0)
+                price_raw = payload.get("fill_price") or payload.get("fillprice") or payload.get("average_price") or payload.get("averageprice") or "0"
+                price = Decimal(str(price_raw))
+                if qty <= 0 or price <= 0:
+                    event.processing_error = "Fill quantity or price is unavailable"
+                    continue
+                pos = None
+                needs_alloc = False
+                if order.order_purpose == "EXIT":
+                    pos = (await db.execute(select(Position).where(
+                        Position.exit_order_id == order.id).with_for_update())).scalar_one_or_none()
+                    if pos is not None:
+                        existing_alloc = await db.execute(select(PositionExitAllocation.id).where(
+                            PositionExitAllocation.broker_name == broker_name,
+                            PositionExitAllocation.account_key == account_key,
+                            PositionExitAllocation.broker_trade_id == event.broker_trade_id))
+                        if existing_alloc.scalar_one_or_none() is None:
+                            if qty > int(pos.quantity):
+                                event.processing_error = "Exit fill exceeds confirmed residual quantity"
+                                continue
+                            needs_alloc = True
+                trade_fill = Fill(
+                    order_id=order.id, broker_fill_id=event.broker_trade_id,
+                    broker_name=broker_name, account_key=account_key,
+                    fill_time=event.occurred_at, filled_quantity=qty, fill_price=price,
+                    side=order.side, product_type=payload.get("product_type") or payload.get("product") or "UNKNOWN",
+                    charge_source="PROVISIONAL",
+                )
+                db.add(trade_fill)
+                old_qty = int(order.filled_quantity or 0)
+                total_qty = old_qty + qty
+                order.average_fill_price = price if old_qty == 0 else (
+                    (Decimal(order.average_fill_price or price) * old_qty + price * qty)
+                    / total_qty
+                )
+                order.filled_quantity = min(order.quantity, total_qty)
+                if needs_alloc and pos is not None:
+                    gross = (price - Decimal(pos.entry_price)) * qty
+                    db.add(PositionExitAllocation(
+                        position_id=pos.id, broker_name=broker_name, account_key=account_key,
+                        broker_trade_id=event.broker_trade_id, quantity=qty, fill_price=price,
+                        charges=Decimal("0"), realized_gross=gross, realized_net=gross,
+                        occurred_at=event.occurred_at,
+                    ))
+                    pos.quantity -= qty
+                    pos.gross_pnl = Decimal(pos.gross_pnl or 0) + gross
+                    pos.net_pnl = Decimal(pos.net_pnl or 0) + gross
+                    if pos.quantity == 0:
+                        pos.status = "CLOSED"
+                        pos.exit_price = price
+                        pos.exit_time = event.occurred_at
+                        pos.exit_reason = "BROKER_FILLED_EXIT"
                 if event.event_type == "TRADE_FILL":
                     event.processed_at = utcnow()
                     applied += 1

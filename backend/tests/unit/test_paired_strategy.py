@@ -84,7 +84,7 @@ def test_claim_revalidation(case):
     now = T(2)
     timestamp = T(2)
     if case == "expired":
-        now = T(6)
+        now = T(8)
     if case == "future":
         timestamp = T(3)
     ce = D(138 if case == "candidate" else 142)
@@ -96,12 +96,27 @@ def test_claim_revalidation(case):
     assert ok == (case == "valid")
 
 
-def test_stale_resets_crossing():
+def test_stale_resets_confirmation_count_but_keeps_crossing():
     sel = selector()
-    assert not poll(sel,0,26000,138,130,(120,150))
-    assert not poll(sel,4,26000,139,129,(120,150),stamp=0)
-    for sec in (5,6,7):
-        assert not poll(sel,sec,26000,142,128,(120,150))
+    assert not poll(sel, 0, 26000, 138, 130, (120, 150))
+    assert not poll(sel, 6, 26000, 139, 129, (120, 150), stamp=0)
+    assert not poll(sel, 7, 26000, 142, 128, (120, 150))
+    assert poll(sel, 8, 26000, 142, 128, (120, 150))
+
+
+def test_gap_between_valid_quotes_resets_count_but_keeps_crossing():
+    sel = selector((0,))
+    assert not poll(sel, 0, 26000, 138, 130, (120, 150))
+    assert not poll(sel, 7, 26000, 142, 128, (120, 150))
+    assert poll(sel, 8, 26000, 142, 128, (120, 150))
+
+
+def test_same_second_ltp_change_is_accepted_and_confirmed():
+    sel = selector((0,))
+    assert not poll(sel, 1, 26000, 138, 130, (120, 150), stamp=1)
+    assert not poll(sel, 1, 26000, 142, 129, (120, 150), stamp=1)
+    signal = poll(sel, 2, 26000, 143, 128, (120, 150), stamp=2)
+    assert signal is not None and signal.symbol == "NIFTY26000CE"
 
 
 def test_duplicate_or_missing_shared_average_rejected():
@@ -245,11 +260,11 @@ def test_bad_pair_does_not_block_healthy_pair(fault):
         if fault == "missing":
             quotes.pop(bad.symbol)
         elif fault == "stale":
-            quotes[bad.symbol].observed_at = T(sec - 4)
+            quotes[bad.symbol].observed_at = T(sec - 6)
         elif fault == "open_missing":
             quotes[bad.symbol].open = None
         elif fault == "inconsistent":
-            sel.last_seen[bad.symbol] = (T(sec), D(99))
+            sel.last_seen[bad.symbol] = (T(sec + 1), D(99))
         return sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(sec)), quotes, T(sec), 3)
     assert not observe(10, 138)
     signal = observe(11, 139)

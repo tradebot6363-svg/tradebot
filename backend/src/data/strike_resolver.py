@@ -5,6 +5,7 @@ Resolves ATM / ATM±N strikes from pre-open indicative price and finds nearest w
 from typing import List, Tuple, Optional
 from decimal import Decimal
 from datetime import datetime, date
+from zoneinfo import ZoneInfo
 import logging
 from src.brokers.models import InstrumentInfo
 
@@ -67,7 +68,7 @@ class StrikeResolver:
         Supports dynamic underlying assets (NIFTY, BANKNIFTY, FINNIFTY, STOCKS) and configurable strike steps.
         """
         if today_date is None:
-            today_date = date.today()
+            today_date = datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
         if step is None or step <= 0:
             step = StrikeResolver.get_default_step(underlying)
@@ -82,9 +83,14 @@ class StrikeResolver:
             target_strike = atm_strike - step
 
         # Filter option contracts for the given underlying with expiry >= today (case-insensitive)
+        def _exp_date(exp) -> date:
+            return exp.date() if isinstance(exp, datetime) else exp
+
         candidates = [
             inst for inst in instruments
-            if inst.name and inst.name.upper() == underlying.upper() and inst.expiry is not None and inst.expiry.date() >= today_date
+            if inst.name and inst.name.upper() == underlying.upper()
+            and inst.instrument_type in ("CE", "PE")
+            and inst.expiry is not None and _exp_date(inst.expiry) >= today_date
         ]
 
         if not candidates:
@@ -92,13 +98,13 @@ class StrikeResolver:
             return None, None
 
         # Find nearest expiry date
-        nearest_expiry = min(inst.expiry for inst in candidates)
+        nearest_expiry = min(_exp_date(inst.expiry) for inst in candidates)
 
         ce_contract = None
         pe_contract = None
 
         for inst in candidates:
-            if inst.expiry == nearest_expiry and inst.strike == Decimal(str(target_strike)):
+            if _exp_date(inst.expiry) == nearest_expiry and inst.strike == Decimal(str(target_strike)):
                 if inst.instrument_type == "CE":
                     ce_contract = inst
                 elif inst.instrument_type == "PE":

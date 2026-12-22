@@ -81,6 +81,8 @@ def quote_timestamp(value) -> Optional[datetime]:
             dt = value
         elif str(value).isdigit():
             stamp = int(value)
+            if stamp <= 0:
+                return None
             return datetime.fromtimestamp(stamp / 1000 if stamp > 10**12 else stamp, timezone.utc)
         else:
             dt = datetime.fromisoformat(str(value))

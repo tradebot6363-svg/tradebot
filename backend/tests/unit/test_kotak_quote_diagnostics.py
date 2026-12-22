@@ -71,14 +71,14 @@ async def test_paper_engine_records_actual_selector_rejection(tmp_path):
     h = Harness(trading_day())
     h.data.quote_diagnostics = diag
     h.set_chain(spot="25000")
-    h.data.now = lambda: h.clock.now().replace(second=0)
     try:
         await h.engine.initialize()
         await h.at(9, 15)
         h.data.spot = Decimal("25001")
-        await h.at(9, 15, 1)
-        h.data.opt["NIFTY25000CE"] += Decimal("1")
         await h.at(9, 15, 2)
+        h.data.now = lambda: h.clock.now().replace(second=1)
+        h.data.opt["NIFTY25000CE"] += Decimal("1")
+        await h.at(9, 15, 3)
         assert not h.engine.ctx.pending and not h.engine.ctx.positions
     finally:
         diag.close()
@@ -86,5 +86,5 @@ async def test_paper_engine_records_actual_selector_rejection(tmp_path):
     rejected = [record for record in records if record.get("contract") == "NIFTY25000CE"
                 and record.get("phase") == "selector" and record.get("rejection_reason")]
     assert any("inconsistent broker timestamp" in item["rejection_reason"] and
-               item["timestamp_comparison"] == "same timestamp with changed LTP" and
+               item["timestamp_comparison"] == "timestamp moved backwards" and
                item["previous_accepted_ltp"] for item in rejected)

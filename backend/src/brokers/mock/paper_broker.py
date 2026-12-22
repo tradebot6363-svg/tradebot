@@ -189,6 +189,8 @@ class PaperBrokerAdapter(IBrokerAdapter):
             if not hit:
                 return
             order.triggered = True
+            if t == BrokerOrderType.SL_LIMIT:
+                order.status = BrokerOrderStatus.OPEN
         if t in (BrokerOrderType.MARKET, BrokerOrderType.SL_MARKET):
             self._fill(order, self._slip(req.transaction_type, ltp))
             return
@@ -253,8 +255,7 @@ class PaperBrokerAdapter(IBrokerAdapter):
         order = _PaperOrder(request=request, status=initial)
         self._orders[oid] = order
         self._try_match(order)
-        status = BrokerOrderStatus.COMPLETE if order.status == BrokerOrderStatus.COMPLETE else BrokerOrderStatus.OPEN
-        return BrokerOrderResponse(oid, status, "Paper order accepted")
+        return BrokerOrderResponse(oid, order.status, "Paper order accepted")
 
     @_durable_operation(mutates=True)
     async def modify_order(self, order_id: str, price: Optional[Decimal] = None,

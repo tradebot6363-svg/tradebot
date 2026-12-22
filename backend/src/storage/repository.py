@@ -197,13 +197,19 @@ class OrderRepository:
         order_id: int,
         status: str,
         broker_order_id: Optional[str] = None,
-        error_msg: Optional[str] = None
+        error_msg: Optional[str] = None,
+        filled_quantity: Optional[int] = None,
+        average_fill_price: Optional[Decimal] = None,
     ) -> None:
-        values = {"status": status}
+        values: Dict[str, Any] = {"status": status}
         if broker_order_id:
             values["broker_order_id"] = broker_order_id
         if error_msg:
             values["error_message"] = error_msg
+        if filled_quantity is not None:
+            values["filled_quantity"] = int(filled_quantity)
+        if average_fill_price is not None:
+            values["average_fill_price"] = average_fill_price
 
         stmt = update(Order).where(Order.id == order_id).values(**values)
         await session.execute(stmt)
@@ -264,13 +270,13 @@ class FillRepository:
         if existing.scalar_one_or_none() is not None:
             return False
         try:
-            async with session.begin():
-                session.add(Fill(
-                    order_id=order_id, broker_fill_id=broker_trade_id, broker_name=broker_name,
-                    account_key=account_key, fill_time=fill_time, filled_quantity=filled_quantity,
-                    fill_price=fill_price, side=side, product_type=product_type,
-                    actual_charges=actual_charges, charge_source=charge_source,
-                ))
+            session.add(Fill(
+                order_id=order_id, broker_fill_id=broker_trade_id, broker_name=broker_name,
+                account_key=account_key, fill_time=fill_time, filled_quantity=filled_quantity,
+                fill_price=fill_price, side=side, product_type=product_type,
+                actual_charges=actual_charges, charge_source=charge_source,
+            ))
+            await session.commit()
         except IntegrityError:
             await session.rollback()
             return False
