@@ -45,6 +45,7 @@ class StrikePoolIn(BaseModel):
     opposite_action: Literal["SKIP", "BUY_OPPOSITE"] = "SKIP"
     confirm_ticks: int = Field(default=2, ge=1, le=10)
     dual_confirmation: Literal[True] = True
+    window_reference: Optional[Decimal] = Field(default=None, gt=0)
 
 
 def _default_config() -> StrikePoolConfig:
@@ -194,7 +195,7 @@ async def _update_pool(payload):
         if engine is None:
             await publish()
         else:
-            await engine.apply_strike_pool(cfg, publish=publish)
+            await engine.apply_strike_pool(cfg, publish=publish, window_reference=payload.window_reference)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from exc
 

@@ -584,3 +584,34 @@ async def test_pool_persistence_failure_keeps_active_selector(clean_db):
     assert h.engine.selector is previous
     assert set(h.engine.ctx.slot_insts) == previous_symbols
     assert h.engine.ctx.window_reference == D("25017")
+
+
+async def test_manual_window_reference_updates_engine_and_db(clean_db, monkeypatch, tmp_path):
+    from src.api.routes import strikes
+    from src.storage.models import TradingWindowState
+    from src.storage.session import AsyncSessionLocal
+    from tests.unit.test_window_reference import later_window
+
+    h = later_window()
+    await h.engine.initialize()
+    await h.at(10, 0)
+    assert h.engine.ctx.window_reference == D("25017")
+
+    monkeypatch.setattr(strikes, "POOL_FILE", tmp_path / "pool.json")
+    monkeypatch.setattr(strikes, "get_engine", lambda: h.engine)
+    monkeypatch.setattr(strikes, "current_settings", dict(strikes.current_settings, strike_step=50))
+
+    cfg = selector((0,)).config
+    cfg.ce_default_average = cfg.pe_default_average = D("100")
+    body = strikes._to_dict(cfg)
+    body["window_reference"] = "25050"
+    res = await strikes.update_strike_pool(strikes.StrikePoolIn(**body))
+    assert res["status"] == "SUCCESS"
+    assert h.engine.ctx.window_reference == D("25050")
+    assert h.state["window_reference"] == 25050.0
+    assert h.engine.selector.window_reference == D("25050")
+    assert "NIFTY25050CE" in h.engine.ctx.slot_insts
+
+    async with AsyncSessionLocal() as db:
+        row = await db.get(TradingWindowState, h.engine._window_key())
+        assert row is not None and row.reference == D("25050")

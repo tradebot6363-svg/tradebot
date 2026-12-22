@@ -922,10 +922,12 @@ class TradingEngine:
         return (self._manual_entry_lock or self._health_entry_lock or
                 (ctx and (ctx.pending or ctx.positions or ctx.untracked_position)))
 
-    async def apply_strike_pool(self, config: StrikePoolConfig, publish=None, lock_held: bool = False) -> None:
+    async def apply_strike_pool(self, config: StrikePoolConfig, publish=None, lock_held: bool = False,
+                                window_reference: Optional[Decimal] = None) -> None:
         """Atomically apply a new CE/PE pool while the engine is running.
 
-        The session-open baseline and entry guard are retained. Condition counters are
+        The session-open baseline and entry guard are retained unless an explicit
+        manual `window_reference` override is supplied. Condition counters are
         intentionally reset for the new configuration; existing/pending positions keep
         their original InstrumentInfo and continue to be polled/managed.
         """
@@ -943,15 +945,39 @@ class TradingEngine:
                     raise ValueError("Paired strategy requires paper mode")
                 if self.pair_edits_blocked():
                     raise ValueError("Resolve pending orders, positions and safety locks before editing the paired pool")
-            if not ctx or not ctx.prepared or not ctx.open_captured or not self.selector:
+            if window_reference is not None and ctx:
+                ref = Decimal(str(window_reference))
+                if ref <= 0:
+                    raise ValueError("window_reference must be greater than zero")
+                async with self.session_factory() as sess:
+                    key = self._window_key()
+                    row = await sess.get(TradingWindowState, key)
+                    if row is None:
+                        sess.add(TradingWindowState(**key, reference=ref))
+                    else:
+                        row.reference = ref
+                    await sess.commit()
+                ctx.window_reference = ref
+                self.state["window_reference"] = float(ref)
+                if ctx.skip_reason in (
+                    "Missed opening quote for this trading window",
+                    "Window reference unavailable: waiting for verified opening quote",
+                ):
+                    ctx.skip_reason = None
+                self.log("INFO", "STRATEGY", "WINDOW_REFERENCE_MANUAL",
+                         f"Manual window reference {ref} applied for {self.arbiter.window_start}-{self.arbiter.window_end}")
+            if not ctx or not ctx.prepared or (window_reference is None and (not ctx.open_captured or not self.selector)):
                 if publish:
                     await publish()
                 if ctx and ctx.skip_reason and ctx.skip_reason.startswith("Strike pool invalid:"):
                     ctx.skip_reason = None
                     self.selector = None
+                await self._publish()
                 return
             if ctx.window_reference is None:
                 raise RuntimeError("Cannot apply live strike changes: captured market-open baseline is missing")
+            if not ctx.params:
+                ctx.params = dict(self.get_params())
             # Build a replacement selector before mutating live state. If resolution fails,
             # the old selector and subscriptions remain untouched.
             selector_type = PairedSelector if config.strategy_version == "paired_v1" else MultiStrikeSelector
@@ -965,7 +991,10 @@ class TradingEngine:
             if config.strategy_version == "legacy":
                 replacement.aborted_sides.update(ctx.saved_aborts)
             # Preserve the day's already-awarded execution token across a live edit.
-            replacement.winner_symbol = previous_selector.winner_symbol
+            replacement.winner_symbol = previous_selector.winner_symbol if previous_selector else None
+            if not ctx.open_captured:
+                ctx.open_captured = True
+                self._advance(BotState.EVALUATING_TRIGGERS)
             new_instruments: Dict[str, InstrumentInfo] = {}
             for slot in slots:
                 if slot.enabled and slot.resolved and slot.symbol in ctx.by_symbol:

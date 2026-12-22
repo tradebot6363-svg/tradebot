@@ -29,23 +29,23 @@ export const StrikePoolPanel: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [spotOpen, setSpotOpen] = useState<number | null>(null);
+  const [liveSpot, setLiveSpot] = useState<number | null>(null);
   const [manualOverride, setManualOverride] = useState(false);
-  const [refSource, setRefSource] = useState<'window_reference' | 'spot_price' | 'spot_open' | 'manual' | 'none'>('none');
+  const [refSource, setRefSource] = useState<'window_reference' | 'manual' | 'auto_waiting'>('auto_waiting');
   const [msg, setMsg] = useState('');
   const [errors, setErrors] = useState<string[]>([]);
 
   const syncFromMarket = async (activeCheck = () => true) => {
     const status = await apiFetch('/api/monitor/status').then(r => r.ok ? r.json() : null).catch(() => null);
     if (!activeCheck() || !status) return;
+    const live = Number(status.spot_price) > 0 ? Number(status.spot_price) : (Number(status.spot_open) > 0 ? Number(status.spot_open) : null);
+    setLiveSpot(live);
     if (Number(status.window_reference) > 0) {
       setSpotOpen(Number(status.window_reference));
       setRefSource('window_reference');
-    } else if (Number(status.spot_price) > 0) {
-      setSpotOpen(Number(status.spot_price));
-      setRefSource('spot_price');
-    } else if (Number(status.spot_open) > 0) {
-      setSpotOpen(Number(status.spot_open));
-      setRefSource('spot_open');
+    } else {
+      setSpotOpen(null);
+      setRefSource('auto_waiting');
     }
   };
 
@@ -74,9 +74,10 @@ export const StrikePoolPanel: React.FC = () => {
   }, [manualOverride]);
 
   const step = Math.max(1, pool?.strike_step || 50);
+  const previewBase = spotOpen !== null && Number.isFinite(spotOpen) && spotOpen > 0 ? spotOpen : liveSpot;
   const strikeOf = (offset: number) =>
-    spotOpen !== null && Number.isFinite(spotOpen) && spotOpen > 0
-      ? String(Math.round((spotOpen + offset) / step) * step)
+    previewBase !== null && Number.isFinite(previewBase) && previewBase > 0
+      ? String(Math.round((previewBase + offset) / step) * step)
       : '--';
   const patch = (side: SideKey, i: number, p: Partial<Slot>) => setPool(prev => prev ? ({ ...prev, [side]: prev[side].map((s, idx) => idx === i ? { ...s, ...p } : s) }) : prev);
   const addSlot = (side: SideKey) => {
@@ -127,7 +128,7 @@ export const StrikePoolPanel: React.FC = () => {
     if (validationErrors.length) return;
     setSaving(true);
     try {
-      const body = {
+      const body: Record<string, unknown> = {
         strategy_version: "paired_v1",
         ce: pool.ce.map(({ offset_points, average, enabled }) => ({ offset_points, average, enabled })),
         pe: pool.pe.map(({ offset_points, average, enabled }) => ({ offset_points, average, enabled })),
@@ -135,6 +136,9 @@ export const StrikePoolPanel: React.FC = () => {
         direction_deadband_points: pool.direction_deadband_points,
         confirm_ticks: pool.confirm_ticks, dual_confirmation: true,
       };
+      if (manualOverride && spotOpen !== null && Number.isFinite(spotOpen) && spotOpen > 0) {
+        body.window_reference = spotOpen;
+      }
       const res = await apiFetch('/api/strikes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const d = await res.json();
       if (!res.ok) {
@@ -142,6 +146,8 @@ export const StrikePoolPanel: React.FC = () => {
         return;
       }
       setPool(d.pool);
+      setManualOverride(false);
+      await syncFromMarket();
       setMsg(`${d.applied === 'IMMEDIATE' ? 'Applied immediately' : 'Saved configuration'}: ${d.pool.ce.length} CE + ${d.pool.pe.length} PE slots.${d.warnings?.length ? ' Warnings: ' + d.warnings.join(' | ') : ''}`);
     } catch (e) { setErrors([(e as Error).message || 'Network error while saving strike pool.']); }
     finally { setSaving(false); }
@@ -224,22 +230,32 @@ export const StrikePoolPanel: React.FC = () => {
           <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700"><RefreshCw className="h-3.5 w-3.5" /> Live pool edits enabled</span>
         </div>
         <div className="mt-4 grid grid-cols-1 gap-2 rounded-xl bg-slate-50 p-3 sm:grid-cols-[220px_1fr] sm:items-center">
-          <label className="text-xs font-semibold text-slate-600" htmlFor="strike-preview-open">Preview window reference</label>
+          <label className="text-xs font-semibold text-slate-600" htmlFor="strike-preview-open">Window reference</label>
           <div className="flex flex-wrap items-center gap-3">
             <input
               id="strike-preview-open"
               type="number"
               min="0.01"
-              placeholder="Waiting for live spot..."
+              placeholder={liveSpot ? `Auto (${liveSpot})` : 'Auto at window start'}
               value={spotOpen ?? ''}
               onChange={e => {
                 const raw = e.target.value;
+                if (raw === '') {
+                  setManualOverride(false);
+                  syncFromMarket();
+                  return;
+                }
                 setManualOverride(true);
                 setRefSource('manual');
-                setSpotOpen(raw === '' ? null : Number(raw));
+                setSpotOpen(Number(raw));
               }}
               className="h-10 w-full max-w-[180px] rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
             />
+            {liveSpot !== null && (
+              <span className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-mono text-slate-600">
+                Live spot: {liveSpot}
+              </span>
+            )}
             {manualOverride && (
               <button
                 type="button"
@@ -249,19 +265,15 @@ export const StrikePoolPanel: React.FC = () => {
                 }}
                 className="inline-flex h-8 items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-100"
               >
-                <RefreshCw className="h-3 w-3" /> Sync Live
+                <RefreshCw className="h-3 w-3" /> Use Auto
               </button>
             )}
             <span className="text-[11px] text-slate-500">
               {refSource === 'window_reference'
-                ? 'Synced to captured window reference.'
-                : refSource === 'spot_price'
-                  ? 'Synced to live market spot price.'
-                  : refSource === 'spot_open'
-                    ? 'Synced to session open price.'
-                    : refSource === 'manual'
-                      ? 'Manual preview only. Engine uses captured window reference.'
-                      : 'Waiting for live market spot price…'}
+                ? 'Locked window reference from engine (edit & Apply to override).'
+                : refSource === 'manual'
+                  ? 'Manual override: click Apply live strike changes to lock this into the engine.'
+                  : 'Auto-captures live spot at window start (or enter a value & Apply to override).'}
             </span>
           </div>
         </div>
