@@ -1,4 +1,4 @@
-import { apiFetch, login, logout, refreshCsrf } from './lib/api';
+import { login, logout, refreshCsrf } from './lib/api';
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Gauge, Receipt, Sliders, BarChart3, ScrollText, LockKeyhole, UserRound, Eye, EyeOff, ShieldCheck, LoaderCircle } from 'lucide-react';

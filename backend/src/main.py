@@ -144,7 +144,14 @@ async def run_server():
     import hashlib
     account_fingerprint = hashlib.sha256(account_identity.encode("utf-8", "ignore")).hexdigest()[:24]
     lease_key = f"{global_settings.BROKER_TYPE.upper()}:{account_fingerprint}:{global_settings.TRADE_MODE.upper()}"
-    if not await acquire_engine_lease(AsyncSessionLocal, lease_key, owner_id):
+    acquired = False
+    for _ in range(18):
+        if await acquire_engine_lease(AsyncSessionLocal, lease_key, owner_id):
+            acquired = True
+            break
+        logger.warning("Waiting for prior engine instance to release lease %s...", lease_key)
+        await asyncio.sleep(2)
+    if not acquired:
         raise SystemExit(f"Another TradeBot engine owns {lease_key}. Refusing to start a second trading loop.")
     from src.storage.safety import get_engine_fencing_token
     fencing_token = await get_engine_fencing_token(AsyncSessionLocal, lease_key, owner_id)

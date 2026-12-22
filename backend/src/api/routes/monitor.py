@@ -4,12 +4,15 @@ Live state served to the dashboard (REST + WebSocket). Everything here is writte
 TradingEngine; there is no seeded/demo data - an idle bot shows an idle dashboard.
 """
 import asyncio
+import json
 import logging
+import math
 from datetime import datetime
 from typing import Any, Dict
 
 import zoneinfo
 from fastapi import APIRouter, Depends
+from fastapi.responses import Response
 
 from config.settings import global_settings
 from src.api.auth import verify_token_durable as verify_token
@@ -68,9 +71,23 @@ async def _persist(level: str, category: str, event_name: str, message: str) -> 
         logger.debug("Event persistence failed: %s", exc)
 
 
+def _sanitize_json(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json(v) for v in value]
+    return value
+
+
+def safe_state_json(payload: Any) -> str:
+    return json.dumps(_sanitize_json(payload), default=str, allow_nan=False)
+
+
 @router.get("/status")
 async def get_live_status():
-    return state_cache
+    return Response(content=safe_state_json(state_cache), media_type="application/json")
 
 
 @router.get("/events")

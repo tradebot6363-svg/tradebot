@@ -77,7 +77,7 @@ async def websocket_endpoint(websocket: WebSocket):
     register_websocket(websocket)
     try:
         # Send initial full state snapshot using the same safe serializer as broadcasts.
-        initial_payload = json.dumps({"type": "STATE_UPDATE", "data": monitor.state_cache}, default=str)
+        initial_payload = monitor.safe_state_json({"type": "STATE_UPDATE", "data": monitor.state_cache})
         await websocket.send_text(initial_payload)
         while True:
             if not await is_session_valid_durable(websocket.scope.get("session", {})):
@@ -106,7 +106,7 @@ async def broadcast_state():
     """Broadcasts current state cache concurrently to all connected WebSocket clients."""
     if not connected_clients:
         return
-    payload = json.dumps({"type": "STATE_UPDATE", "data": monitor.state_cache}, default=str)
+    payload = monitor.safe_state_json({"type": "STATE_UPDATE", "data": monitor.state_cache})
     clients = list(connected_clients)
     results = await asyncio.gather(
         *(asyncio.wait_for(client.send_text(payload), timeout=2.0) for client in clients),
