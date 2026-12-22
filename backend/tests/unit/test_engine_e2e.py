@@ -218,7 +218,7 @@ async def test_waiting_decisions_are_logged_on_change_only():
     for second in range(8):
         await h.at(9, 15, second)
     messages = [log[3] for log in h.logs if log[2] == "PAIRED_WAITING"]
-    assert any("Waiting for average crossing" in message and "2/2" in message for message in messages)
+    assert any("Waiting for candidate above open and average" in message and "2/2" in message for message in messages)
     assert len(messages) <= 4
 
 
@@ -342,7 +342,7 @@ async def test_reconciliation_mismatch_blocks_paired_entry():
         assert await OrderRepository.count_entry_orders(session, h.today.isoformat()) == 0
 
 
-async def test_restart_before_entry_requires_new_crossing():
+async def test_restart_before_entry_requires_fresh_confirmations():
     h = Harness(trading_day())
     h.data.spot = D("25050")
     h.set_chain(ce=95)
@@ -358,16 +358,16 @@ async def test_restart_before_entry_requires_new_crossing():
     restarted.set_chain(ce=125)
     await restarted.engine.initialize()
     await restarted.at(9, 15, 3)
-    await restarted.at(9, 15, 4)
-    await restarted.at(9, 15, 5)
     assert restarted.engine.ctx.position is None
     assert restarted.engine.ctx.window_reference == D("25000")
-    restarted.data.opt["NIFTY25050CE"] = D("95")
-    await restarted.at(9, 15, 6)
-    restarted.data.opt["NIFTY25050CE"] = D("124")
-    await restarted.at(9, 15, 7)
-    restarted.data.opt["NIFTY25050CE"] = D("125")
-    await restarted.at(9, 15, 8)
+    restarted.data.opt["NIFTY25050CE"] = D("126")
+    restarted.data.opt["NIFTY25050PE"] -= D("1")
+    await restarted.at(9, 15, 4)
+    assert restarted.engine.ctx.position is None
+    restarted.data.opt["NIFTY25050CE"] = D("127")
+    restarted.data.opt["NIFTY25050PE"] -= D("1")
+    await restarted.at(9, 15, 5)
+    assert restarted.engine.ctx.position is not None
     assert restarted.engine.ctx.position is not None
 
 

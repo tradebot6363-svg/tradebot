@@ -75,7 +75,7 @@ export const ConditionMatrix: React.FC<Props> = ({ pool, message, windowStart, w
         Window reference {pool.window_reference ?? '--'} | Spot {pool.spot_ltp ?? '--'} | Direction {pool.direction} | Trades {pool.trades_today}{pool.window_start && pool.window_end ? ` | Window ${pool.window_start}–${pool.window_end}` : ''} | Guard {pool.guard_state}{pool.strategy_version === 'paired_v1' && ` | Expiry ${pool.expiry?.slice(0, 10) ?? 'Unavailable'}`}{pool.strategy_version !== 'paired_v1' && ` | Aborted sides ${pool.aborted_sides?.join(", ") || "none"}`}
       </div>
       <div className="text-xs text-slate-400">
-        {pool.strategy_version === 'paired_v1' ? 'Candidate: condition 1 is Open < Avg; condition 2 is LTP > Open and LTP ≥ Avg. Opposite: condition 1 is LTP < Open; condition 2 is LTP < Avg. A selected signal is not necessarily a filled order.' : <>Matrix: the direction-aligned option must be Open &gt; Avg and LTP &gt; Avg; an opposite-side option must be Open &lt; Avg and LTP &lt; Avg.
+        {pool.strategy_version === 'paired_v1' ? 'Candidate: condition 1 is LTP > Open; condition 2 is LTP > Avg. Opposite: condition 1 is LTP < Open; condition 2 is LTP < Avg. A selected signal is not necessarily a filled order.' : <>Matrix: the direction-aligned option must be Open &gt; Avg and LTP &gt; Avg; an opposite-side option must be Open &lt; Avg and LTP &lt; Avg.
         Both legs require consecutive confirming ticks.</>}
       </div>
       <div className="grid grid-cols-1 gap-5">

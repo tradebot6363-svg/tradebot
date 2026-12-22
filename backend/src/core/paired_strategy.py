@@ -129,14 +129,14 @@ class PairedSelector(MultiStrikeSelector):
             return False, "Pair quote timestamps exceed freshness skew limit"
         candidate_open, opposite_open = self.opens[slot.symbol], self.opens[other.symbol]
         primary, confirmation = self.legs.get(slot.symbol), self.legs.get(other.symbol)
-        if not primary or not confirmation or not primary.below:
-            return False, "Crossing history unavailable"
+        if not primary or not confirmation:
+            return False, "Confirmation history unavailable"
         if min(primary.count, confirmation.count) < self.config.confirm_ticks:
             return False, "Confirmation incomplete"
         if any(leg.timestamp is None or (now - leg.timestamp).total_seconds() < 0 or
                (now - leg.timestamp).total_seconds() > limit for leg in (primary, confirmation)):
             return False, "Confirmation expired"
-        if not (candidate_open < slot.average and candidate.ltp > candidate_open and candidate.ltp >= slot.average):
+        if not (candidate.ltp > candidate_open and candidate.ltp > slot.average):
             return False, "Candidate premium condition changed"
         if not (opposite.ltp < opposite_open and opposite.ltp < other.average):
             return False, "Opposite premium condition changed"
@@ -234,12 +234,9 @@ class PairedSelector(MultiStrikeSelector):
                     leg.count = 0
                 new = sym in new_symbols
                 if slot is candidate:
-                    first, second = op < avg, q.ltp > op and q.ltp >= avg
-                    if q.ltp < avg and new:
-                        leg.below = True
-                    valid = first and second and leg.below
-                    status = ("Opening premium at or above average" if not first else
-                              "Waiting for average crossing" if not valid else "Confirming candidate")
+                    first, second = q.ltp > op, q.ltp > avg
+                    valid = first and second
+                    status = "Confirming candidate" if valid else "Waiting for candidate above open and average"
                 else:
                     first, second = q.ltp < op, q.ltp < avg
                     valid = first and second
@@ -253,7 +250,7 @@ class PairedSelector(MultiStrikeSelector):
                                       cond1_open_vs_avg=first, cond2_ltp_vs_avg=second,
                                       quote_fresh=True, observed_at=q.observed_at.isoformat(),
                                       candidate_above_open=(q.ltp > op) if slot is candidate else None,
-                                      crossed_average=leg.below and q.ltp >= avg if slot is candidate else None)
+                                      crossed_average=valid if slot is candidate else None)
                 self._status[sym] = status
             for slot, mate in ((candidate, other), (other, candidate)):
                 self.rows[slot.symbol].update(dual_confirmations=self.legs[mate.symbol].count,
@@ -266,7 +263,7 @@ class PairedSelector(MultiStrikeSelector):
             reason = (f"paired_v1 window={self.arbiter.window_start}-{self.arbiter.window_end} R={self.window_reference} "
                       f"spot={spot.ltp}@{spot.observed_at.isoformat()} direction={bias.value} "
                       f"strike={candidate.strike} expiry={self.expiry} offset={offset} priority=ATM-then-nearest-upper "
-                      f"average={candidate.average} crossing=observed freshness_limit={age_limit}s "
+                      f"average={candidate.average} rule=open_above_avg_above freshness_limit={age_limit}s "
                       + " ".join(f"{s.symbol} open={self.opens[s.symbol]} ltp={quotes[s.symbol].ltp}@{quotes[s.symbol].observed_at.isoformat()} confirmations={self.legs[s.symbol].count}/{required}" for s in (candidate, other)))
             signal = ExecutionSignal(side, candidate.symbol, quotes[candidate.symbol].ltp, now.isoformat(), reason)
             if self.arbiter.claim_sync(signal):

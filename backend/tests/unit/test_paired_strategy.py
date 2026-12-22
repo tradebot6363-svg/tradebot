@@ -38,29 +38,27 @@ def test_client_reversal_and_one_window_token():
     assert [s.strike for s in sel.config.ce_slots] == [26050, 26000, 25950]
     assert not poll(sel, 0, 26020, 155, 90)
     assert not poll(sel, 1, 25980, 145, 130)
-    assert not poll(sel, 2, 25960, 125, 138)
-    assert not poll(sel, 3, 25960, 124, 139)
-    assert not poll(sel, 4, 25960, 124, 139, stamp=3)
-    signal = poll(sel, 5, 25960, 123, 142)
+    assert not poll(sel, 2, 25960, 125, 140)
+    assert not poll(sel, 3, 25960, 124, 140, stamp=2)
+    signal = poll(sel, 4, 25960, 123, 142)
     assert signal.symbol == "NIFTY26000PE" and "average=139" in signal.reason
-    assert not poll(sel, 6, 25960, 122, 143)
+    assert not poll(sel, 5, 25960, 122, 143)
 
 
 @pytest.mark.parametrize("spot", [25990, 26050])
 def test_upper_can_win_before_atm_without_level_gate_or_abort(spot):
     sel = selector()
-    for sec, ce in enumerate([138, 139, 142]):
+    for sec, ce in enumerate([138, 140, 142]):
         sig = poll(sel, sec, spot, 135, 130-sec, (120, 150), override={(50, Side.CE):ce})
     assert sig.symbol == "NIFTY26050CE" and not sel.aborted_sides
 
 
 @pytest.mark.parametrize("spot,opens,ce,pe", [
-    (25989,(120,150),[138,139,142],[130,129,128]),
-    (26020,(139,150),[138,139,142],[130,129,128]),
-    (26020,(148,150),[138,139,142],[130,129,128]),
-    (26020,(120,100),[138,139,142],[110,109,108]),
-    (25980,(148,105),[145,144,143],[138,139,142]),
-    (26020,(120,150),[140,141,142],[130,129,128]),
+    (25989,(120,150),[140,141,142],[130,129,128]),
+    (26020,(145,150),[140,141,142],[130,129,128]),
+    (26020,(120,150),[138,139,139],[130,129,128]),
+    (26020,(120,100),[140,141,142],[110,109,108]),
+    (25980,(148,130),[145,144,143],[140,141,142]),
 ])
 def test_blocked_comparisons(spot, opens, ce, pe):
     sel = selector()
@@ -68,9 +66,16 @@ def test_blocked_comparisons(spot, opens, ce, pe):
         assert not poll(sel, sec, spot, ce[sec], pe[sec], opens)
 
 
+def test_open_above_average_enters_when_ltp_above_open_and_average():
+    sel = selector((0,))
+    assert not poll(sel, 0, 26020, 151, 130, (150, 150))
+    sig = poll(sel, 1, 26020, 152, 129, (150, 150))
+    assert sig is not None and sig.symbol == "NIFTY26000CE"
+
+
 def test_only_matching_opposite_confirms():
     sel = selector()
-    for sec, price in enumerate([138,139,142]):
+    for sec, price in enumerate([138,140,142]):
         assert not poll(sel,sec,25990,135,130,(120,150),
                         override={(0,Side.CE):price,(0,Side.PE):145})
 
@@ -78,7 +83,7 @@ def test_only_matching_opposite_confirms():
 @pytest.mark.parametrize("case", ["valid", "expired", "future", "reversal", "candidate", "opposite"])
 def test_claim_revalidation(case):
     sel = selector((0,))
-    for sec, price in enumerate([138, 139, 142]):
+    for sec, price in enumerate([138, 140, 142]):
         signal = poll(sel, sec, 26000, price, 130 - sec, (120, 150))
     assert signal is not None
     now = T(2)
@@ -96,26 +101,25 @@ def test_claim_revalidation(case):
     assert ok == (case == "valid")
 
 
-def test_stale_resets_confirmation_count_but_keeps_crossing():
+def test_stale_resets_confirmation_count_and_recovers():
     sel = selector()
-    assert not poll(sel, 0, 26000, 138, 130, (120, 150))
-    assert not poll(sel, 6, 26000, 139, 129, (120, 150), stamp=0)
+    assert not poll(sel, 0, 26000, 140, 130, (120, 150))
+    assert not poll(sel, 6, 26000, 141, 129, (120, 150), stamp=0)
     assert not poll(sel, 7, 26000, 142, 128, (120, 150))
-    assert poll(sel, 8, 26000, 142, 128, (120, 150))
+    assert poll(sel, 8, 26000, 143, 127, (120, 150))
 
 
-def test_gap_between_valid_quotes_resets_count_but_keeps_crossing():
+def test_gap_between_valid_quotes_resets_count_and_recovers():
     sel = selector((0,))
-    assert not poll(sel, 0, 26000, 138, 130, (120, 150))
+    assert not poll(sel, 0, 26000, 140, 130, (120, 150))
     assert not poll(sel, 7, 26000, 142, 128, (120, 150))
-    assert poll(sel, 8, 26000, 142, 128, (120, 150))
+    assert poll(sel, 8, 26000, 143, 127, (120, 150))
 
 
 def test_same_second_ltp_change_is_accepted_and_confirmed():
     sel = selector((0,))
-    assert not poll(sel, 1, 26000, 138, 130, (120, 150), stamp=1)
-    assert not poll(sel, 1, 26000, 142, 129, (120, 150), stamp=1)
-    signal = poll(sel, 2, 26000, 143, 128, (120, 150), stamp=2)
+    assert not poll(sel, 1, 26000, 140, 130, (120, 150), stamp=1)
+    signal = poll(sel, 1, 26000, 142, 129, (120, 150), stamp=1)
     assert signal is not None and signal.symbol == "NIFTY26000CE"
 
 
@@ -152,14 +156,14 @@ async def test_paired_engine_paper_entry_edit_restart_and_exit(clean_db):
     assert h.state["window_reference"] == 25050
     h.data.spot = D(25051)
     h.data.opt[pe] = D(130)
-    for sec, price in enumerate([138,139], 1):
+    for sec, price in enumerate([138,140], 1):
         h.data.opt[ce] = D(price)
         await h.at(10,0,sec)
     await h.engine.apply_strike_pool(config)
-    for sec, price in enumerate([142,142,138,139,142], 3):
+    for sec, price in enumerate([142,143], 3):
         h.data.opt[ce] = D(price)
         await h.at(10,0,sec)
-        if sec < 7:
+        if sec < 4:
             assert not h.engine.ctx.positions
     assert h.engine.ctx.position.symbol == ce
     with pytest.raises(ValueError, match="positions"):
@@ -236,13 +240,12 @@ async def test_api_rejects_invalid_shared_average(clean_db, monkeypatch, invalid
     assert strikes.pool_config.ce_slots[0].average == D(139)
 
 
-def test_reversal_requires_new_crossing_and_unresolved_pair_fails_closed():
+def test_deadband_neutral_resets_confirmations_and_unresolved_pair_fails_closed():
     sel = selector(direction_deadband_points=D(3))
-    assert not poll(sel,0,25993,138,130,(120,150))
-    assert not poll(sel,1,25993,139,129,(120,150))
-    assert not poll(sel,2,25991,142,128,(120,150))
-    assert not poll(sel,3,25993,142,127,(120,150))
-    assert not poll(sel,4,25993,143,126,(120,150))
+    assert not poll(sel,0,25993,140,130,(120,150))
+    assert not poll(sel,1,25991,141,129,(120,150))
+    assert not poll(sel,2,25993,142,128,(120,150))
+    assert poll(sel,3,25993,143,127,(120,150)) is not None
     with pytest.raises(ValueError, match="Missing required"):
         sel.start_session(D(25989), instruments=[])
 
@@ -267,7 +270,7 @@ def test_bad_pair_does_not_block_healthy_pair(fault):
             sel.last_seen[bad.symbol] = (T(sec + 1), D(99))
         return sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(sec)), quotes, T(sec), 3)
     assert not observe(10, 138)
-    signal = observe(11, 139)
+    signal = observe(11, 140)
     assert signal and signal.symbol == "NIFTY26050CE"
     assert bad.symbol not in sel.legs
 
@@ -287,11 +290,11 @@ def test_pair_quote_skew_at_limit_and_stale_at_selection_and_dispatch():
             "NIFTY26000PE": Quote("NIFTY26000PE", D(100), open=D(150), observed_at=T(other_time)),
         }
     assert not sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(10)), quotes(10, 138, 7), T(10), 3)
-    signal = sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(11)), quotes(11, 139, 8), T(11), 3)
+    signal = sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(11)), quotes(11, 140, 8), T(11), 3)
     assert signal is not None
-    ok, _ = sel.validate_claim(signal, Quote("spot", D(26000), observed_at=T(11)), quotes(11, 139, 8), T(11), 3)
+    ok, _ = sel.validate_claim(signal, Quote("spot", D(26000), observed_at=T(11)), quotes(11, 140, 8), T(11), 3)
     assert ok
-    ok, reason = sel.validate_claim(signal, Quote("spot", D(26000), observed_at=T(12)), quotes(12, 139, 8), T(12), 3)
+    ok, reason = sel.validate_claim(signal, Quote("spot", D(26000), observed_at=T(12)), quotes(12, 140, 8), T(12), 3)
     assert not ok and "freshness" in reason
     sel2 = selector((0,), confirm_ticks=1)
     assert not sel2.evaluate_batch(Quote("spot", D(26000), observed_at=T(10)), quotes(10, 138, 6), T(10), 3)
@@ -308,12 +311,10 @@ async def test_missing_instrument_blocks_only_its_pair_in_engine(clean_db):
     await h.at(9, 15)
     assert isinstance(h.engine.selector, PairedSelector)
     h.data.spot = D("25001")
-    h.data.opt["NIFTY25050CE"] = D("99")
-    await h.at(9, 15, 1)
-    h.data.opt["NIFTY25050CE"] = D("100")
-    await h.at(9, 15, 2)
     h.data.opt["NIFTY25050CE"] = D("101")
-    await h.at(9, 15, 3)
+    await h.at(9, 15, 1)
+    h.data.opt["NIFTY25050CE"] = D("102")
+    await h.at(9, 15, 2)
     assert h.engine.ctx.position and h.engine.ctx.position.symbol == "NIFTY25050CE"
 
 
@@ -460,18 +461,18 @@ async def test_concurrent_settings_and_pool_updates_share_lock(clean_db, monkeyp
     assert strikes.pool_config.strategy_version == "paired_v1"
 
 
-def test_exact_average_touch_qualifies_after_observed_crossing():
+def test_strict_above_average_required():
     sel = selector((0,), confirm_ticks=1)
-    assert not poll(sel, 0, 26000, 138, 130, (120, 150))
-    signal = poll(sel, 1, 26000, 139, 129, (120, 150))
+    assert not poll(sel, 0, 26000, 139, 130, (120, 150))
+    signal = poll(sel, 1, 26000, 140, 129, (120, 150))
     assert signal.symbol == "NIFTY26000CE"
 
 
 @pytest.mark.parametrize("side,spot,opens,first,second", [
-    (Side.CE, 26000, (100, 90), (109, 85), (110, 85)),
-    (Side.PE, 25980, (154.25, 132.40), (140, 144), (140, 150)),
+    (Side.CE, 26000, (100, 90), (110, 85), (111, 85)),
+    (Side.PE, 25980, (154.25, 132.40), (140, "144.90"), (140, 150)),
 ])
-def test_client_examples_require_observed_crossing(side, spot, opens, first, second):
+def test_client_examples_require_above_open_and_average(side, spot, opens, first, second):
     sel = selector((0,), confirm_ticks=1)
     average = D("110") if side == Side.CE else D("144.90")
     for slot in sel.slots:
@@ -481,33 +482,33 @@ def test_client_examples_require_observed_crossing(side, spot, opens, first, sec
     assert signal is not None and signal.instrument_side == side
 
 
-def test_client_example_c_rejects_invalid_buy_alignment():
+def test_client_example_c_rejects_below_open_and_accepts_above_open():
     sel = selector((0,), confirm_ticks=1)
     for slot in sel.slots:
         slot.average = D("144.90")
     assert not poll(sel, 0, 26000, "140", "120", ("154.25", "132.40"))
-    assert not poll(sel, 1, 26000, "160", "120", ("154.25", "132.40"))
-    assert sel._status["NIFTY26000CE"] == "Opening premium at or above average"
+    assert sel._status["NIFTY26000CE"] == "Waiting for candidate above open and average"
+    sig = poll(sel, 1, 26000, "160", "120", ("154.25", "132.40"))
+    assert sig is not None and sig.symbol == "NIFTY26000CE"
 
 
 @pytest.mark.parametrize("bad", [D("NaN"), D("Infinity"), D("-Infinity"), D("0"), D("-1"), "bad", "123"])
-def test_invalid_quote_fails_closed_and_clears_crossing(bad):
-    sel = selector((0,), confirm_ticks=1)
-    assert not poll(sel, 0, 26000, 138, 130, (120, 150))
-    quotes = {s.symbol: Quote(s.symbol, D(130), open=D(120), observed_at=T(1)) for s in sel.slots}
+def test_invalid_quote_fails_closed_and_resets_confirmations(bad):
+    sel = selector((0,), confirm_ticks=2)
+    assert not poll(sel, 0, 26000, 140, 130, (120, 150))
+    quotes = {s.symbol: Quote(s.symbol, D(141), open=D(120), observed_at=T(1)) for s in sel.slots}
     quotes[sel.config.ce_slots[0].symbol].ltp = bad
     assert not sel.evaluate_batch(Quote("spot", D(26000), observed_at=T(1)), quotes, T(1), 3)
-    assert not poll(sel, 2, 26000, 139, 129, (120, 150))
+    assert not poll(sel, 2, 26000, 142, 129, (120, 150))
 
 
 @pytest.mark.parametrize("bad", [D("NaN"), D("Infinity"), D("0"), D("-1"), "bad"])
 def test_invalid_open_blocks_and_invalid_dispatch_quote_is_rejected(bad):
     sel = selector((0,), confirm_ticks=1)
-    for sec, price in enumerate([138, 139]):
-        signal = poll(sel, sec, 26000, price, 130, (120, 150))
+    signal = poll(sel, 0, 26000, 140, 130, (120, 150))
     assert signal is not None
     spot = Quote("spot", D(26000), observed_at=T(1))
-    ce = Quote("NIFTY26000CE", D(139), open=bad, observed_at=T(1))
+    ce = Quote("NIFTY26000CE", D(140), open=bad, observed_at=T(1))
     pe = Quote("NIFTY26000PE", D(130), open=D(150), observed_at=T(1))
     ok, _ = sel.validate_claim(signal, spot, {ce.symbol: ce, pe.symbol: pe}, T(1), 3)
     assert not ok
@@ -515,21 +516,19 @@ def test_invalid_open_blocks_and_invalid_dispatch_quote_is_rejected(bad):
     assert not sel.evaluate_batch(spot, {ce.symbol: ce, pe.symbol: pe}, T(1), 3)
 
 
-def test_rejection_requires_new_crossing_before_retry():
+def test_rejection_resets_confirmations_and_allows_fresh_retry():
     sel = selector((0,))
-    for sec, price in enumerate([138, 139, 142]):
+    for sec, price in enumerate([140, 142]):
         signal = poll(sel, sec, 26000, price, 130 - sec, (120, 150))
     assert signal is not None
     sel.on_entry_rejected(signal.symbol)
     assert not poll(sel, 3, 26000, 143, 126, (120, 150))
-    assert not poll(sel, 4, 26000, 138, 125, (120, 150))
-    assert not poll(sel, 5, 26000, 139, 124, (120, 150))
-    assert poll(sel, 6, 26000, 140, 123, (120, 150)).symbol == signal.symbol
+    assert poll(sel, 4, 26000, 144, 125, (120, 150)).symbol == signal.symbol
 
 
 def test_atm_priority_when_all_pairs_qualify_in_same_cycle():
     sel = selector()
-    for sec, price in enumerate([138, 139, 142]):
+    for sec, price in enumerate([138, 140, 142]):
         signal = poll(sel, sec, 26000, price, 130 - sec, (120, 150))
     assert signal.symbol == "NIFTY26000CE"
 
@@ -537,18 +536,16 @@ def test_atm_priority_when_all_pairs_qualify_in_same_cycle():
 def test_outer_level_cross_and_return_does_not_abort_side():
     sel = selector()
     assert not poll(sel, 0, 26100, 138, 130, (120, 150))
-    assert not poll(sel, 1, 26000, 139, 129, (120, 150))
+    assert not poll(sel, 1, 26000, 140, 129, (120, 150))
     assert poll(sel, 2, 26000, 142, 128, (120, 150)) is not None
     assert not sel.aborted_sides
 
 
-def test_direction_reversal_requires_new_opposite_crossing_before_entry():
+def test_direction_reversal_requires_fresh_opposite_confirmations_before_entry():
     sel = selector((0,))
-    assert not poll(sel, 0, 26000, 138, 130, (120, 105))
-    assert not poll(sel, 1, 26000, 139, 129, (120, 105))
-    assert not poll(sel, 2, 25980, 119, 138, (120, 105))
-    assert not poll(sel, 3, 25980, 118, 139, (120, 105))
-    signal = poll(sel, 4, 25980, 117, 142, (120, 105))
+    assert not poll(sel, 0, 26000, 140, 130, (120, 105))
+    assert not poll(sel, 1, 25980, 119, 140, (120, 105))
+    signal = poll(sel, 2, 25980, 118, 142, (120, 105))
     assert signal.symbol == "NIFTY26000PE"
 
 
