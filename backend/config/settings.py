@@ -55,7 +55,7 @@ class OrderExecutionConfig(BaseSettings):
 
 class RiskConfig(BaseSettings):
     max_trades_per_day: Optional[int] = Field(default=None, ge=1)
-    max_lots_cap: int = 10
+    max_lots_cap: int = 50
     max_order_value_inr: Decimal = Decimal("200000.0")
     max_daily_loss_inr: Decimal = Decimal("5000.0")
     max_bid_ask_spread_points: Decimal = Decimal("2.0")

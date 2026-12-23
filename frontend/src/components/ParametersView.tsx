@@ -7,15 +7,16 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
   const [exchange, setExchange] = useState('NFO');
   const [underlying, setUnderlying] = useState('NIFTY');
   const [strikeRule, setStrikeRule] = useState('ATM');
-  const [strikeStep, setStrikeStep] = useState(50);
-  const [ceAvg, setCeAvg] = useState(100);
-  const [peAvg, setPeAvg] = useState(95);
-  const [lots, setLots] = useState(1);
-  const [sl, setSl] = useState(20);
-  const [target, setTarget] = useState(40);
+  const [strikeStep, setStrikeStep] = useState<number | ''>(50);
+  const [ceAvg, setCeAvg] = useState<number | ''>(100);
+  const [peAvg, setPeAvg] = useState<number | ''>(95);
+  const [lots, setLots] = useState<number | ''>(1);
+  const [sl, setSl] = useState<number | ''>(20);
+  const [target, setTarget] = useState<number | ''>(40);
   const [windowStart, setWindowStart] = useState('09:15');
   const [windowEnd, setWindowEnd] = useState('09:20');
   const [version, setVersion] = useState(1);
+  const [poolRefreshKey, setPoolRefreshKey] = useState(0);
   const [statusMsg, setStatusMsg] = useState('');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -70,6 +71,17 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
+    if (
+      ceAvg === '' || ceAvg <= 0 ||
+      peAvg === '' || peAvg <= 0 ||
+      lots === '' || lots < 1 || lots > 50 ||
+      sl === '' || sl <= 0 ||
+      target === '' || target <= 0 ||
+      strikeStep === '' || strikeStep < 1
+    ) {
+      alert('Please enter valid positive numbers (Lots must be between 1 and 50).');
+      return;
+    }
     setStatusMsg('');
     setIsSubmitting(true);
     const payload = {
@@ -98,6 +110,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
         setStatusMsg(data.message);
         setVersion(data.version);
         await fetchParams();
+        setPoolRefreshKey((k) => k + 1);
         onSaved?.();
       } else {
         const msg = typeof data.detail === 'string'
@@ -261,9 +274,10 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
             <label className="text-xs font-semibold text-slate-300 block mb-1.5">CE Reference Average</label>
             <input
               type="number"
+              min="0.01"
               step="0.5"
               value={ceAvg}
-              onChange={(e) => setCeAvg(e.target.value === '' ? 0 : parseFloat(e.target.value))}
+              onChange={(e) => setCeAvg(e.target.value === '' ? '' : parseFloat(e.target.value))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
@@ -274,9 +288,10 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
             <label className="text-xs font-semibold text-slate-300 block mb-1.5">PE Reference Average</label>
             <input
               type="number"
+              min="0.01"
               step="0.5"
               value={peAvg}
-              onChange={(e) => setPeAvg(e.target.value === '' ? 0 : parseFloat(e.target.value))}
+              onChange={(e) => setPeAvg(e.target.value === '' ? '' : parseFloat(e.target.value))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
@@ -291,22 +306,23 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
             <input
               type="number"
               min="1"
-              max="10"
+              max="50"
               value={lots}
-              onChange={(e) => setLots(e.target.value === '' ? 1 : parseInt(e.target.value, 10))}
+              onChange={(e) => setLots(e.target.value === '' ? '' : parseInt(e.target.value, 10))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
-            <span className="text-[11px] text-slate-500 mt-1 block">Position sizing quantity</span>
+            <span className="text-[11px] text-slate-500 mt-1 block">Position sizing quantity (1–50 lots)</span>
           </div>
 
           <div>
             <label className="text-xs font-semibold text-slate-300 block mb-1.5">Stop Loss (Points)</label>
             <input
               type="number"
+              min="1"
               step="1"
               value={sl}
-              onChange={(e) => setSl(e.target.value === '' ? 0 : parseFloat(e.target.value))}
+              onChange={(e) => setSl(e.target.value === '' ? '' : parseFloat(e.target.value))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
@@ -317,9 +333,10 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
             <label className="text-xs font-semibold text-slate-300 block mb-1.5">Target (Points)</label>
             <input
               type="number"
+              min="1"
               step="1"
               value={target}
-              onChange={(e) => setTarget(e.target.value === '' ? 0 : parseFloat(e.target.value))}
+              onChange={(e) => setTarget(e.target.value === '' ? '' : parseFloat(e.target.value))}
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
@@ -342,7 +359,13 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
         </div>
       </form>
 
-      <StrikePoolPanel />
+      <StrikePoolPanel
+        refreshKey={poolRefreshKey}
+        onSaved={() => {
+          fetchParams();
+          onSaved?.();
+        }}
+      />
     </div>
   );
 };

@@ -24,7 +24,7 @@ type SideKey = 'ce' | 'pe';
 const MAX_SLOTS_PER_SIDE = 20;
 const makeSlot = (side: SideKey, index: number, step: number): Slot => ({ offset_points: (side === 'ce' ? 1 : -1) * step * (index + 1), average: null, enabled: true });
 
-export const StrikePoolPanel: React.FC = () => {
+export const StrikePoolPanel: React.FC<{ refreshKey?: number; onSaved?: () => void }> = ({ refreshKey = 0, onSaved }) => {
   const [pool, setPool] = useState<Pool | null>(null);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -66,7 +66,7 @@ export const StrikePoolPanel: React.FC = () => {
       finally { if (active) setLoading(false); }
     })();
     return () => { active = false; };
-  }, []);
+  }, [refreshKey]);
 
   useEffect(() => {
     if (manualOverride) return;
@@ -156,6 +156,7 @@ export const StrikePoolPanel: React.FC = () => {
       manualOverrideRef.current = false;
       setManualOverride(false);
       await syncFromMarket();
+      onSaved?.();
       setMsg(`${d.applied === 'IMMEDIATE' ? 'Applied immediately' : 'Saved configuration'}: ${d.pool.ce.length} CE + ${d.pool.pe.length} PE slots.${d.warnings?.length ? ' Warnings: ' + d.warnings.join(' | ') : ''}`);
     } catch (e) { setErrors([(e as Error).message || 'Network error while saving strike pool.']); }
     finally { setSaving(false); }
@@ -217,7 +218,7 @@ export const StrikePoolPanel: React.FC = () => {
         <div className="border-t border-slate-100 bg-slate-50/70 p-4">
           <div className="max-w-sm">
             <label className="mb-1.5 block text-xs font-semibold text-slate-600">Default {isCall ? 'CE' : 'PE'} average premium</label>
-            <input type="number" min="0.01" step="0.05" value={isCall ? pool.ce_default_average : pool.pe_default_average} onChange={e => { setPool({ ...pool, [isCall ? 'ce_default_average' : 'pe_default_average']: e.target.value === '' ? 0 : Number(e.target.value) }); setMsg(''); setErrors([]); }} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" />
+            <input type="number" min="0.01" step="0.05" value={Number.isNaN(isCall ? pool.ce_default_average : pool.pe_default_average) ? '' : (isCall ? pool.ce_default_average : pool.pe_default_average)} onChange={e => { setPool({ ...pool, [isCall ? 'ce_default_average' : 'pe_default_average']: e.target.value === '' ? NaN : Number(e.target.value) }); setMsg(''); setErrors([]); }} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" />
             <p className="mt-1 text-[11px] text-slate-400">Existing saved default; each enabled pair requires an explicit matching average.</p>
           </div>
         </div>
