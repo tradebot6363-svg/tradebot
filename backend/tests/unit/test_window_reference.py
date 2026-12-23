@@ -62,14 +62,14 @@ async def test_opening_quote_observed_in_time_can_be_processed_after_deadline():
     await h.engine.initialize()
     await h.at(9, 59, 59)
     h.data.now = lambda: h.clock.now() - timedelta(seconds=2)
-    await h.at(10, 0, 4)
+    await h.at(10, 0, 11)
     assert h.state["window_reference"] == 25017
 
 
 async def test_late_quote_cannot_seed_window():
     h = later_window()
     await h.engine.initialize()
-    await h.at(10, 0, 4)
+    await h.at(10, 0, 11)
     assert h.engine.selector is None
     assert any(log[2] == "WINDOW_REFERENCE_MISSED" for log in h.logs)
 
@@ -78,7 +78,7 @@ async def test_missed_reference_reports_missing_broker_timestamp():
     h = later_window()
     h.data.now = lambda: None
     await h.engine.initialize()
-    await h.at(10, 0, 4)
+    await h.at(10, 0, 11)
     assert any(log[2] == "WINDOW_REFERENCE_MISSED" and "no usable broker timestamp" in log[3]
                for log in h.logs)
 

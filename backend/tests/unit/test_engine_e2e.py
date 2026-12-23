@@ -254,7 +254,7 @@ async def test_durable_intent_is_revalidated_before_broker_dispatch(monkeypatch,
         row = await original_save(session, order)
         if order.order_purpose == "ENTRY":
             if change == "expired":
-                h.clock.set_time(h.clock.now() + timedelta(seconds=5))
+                h.clock.set_time(h.clock.now() + timedelta(seconds=11))
             else:
                 h.data.spot = D("24990")
         return row
