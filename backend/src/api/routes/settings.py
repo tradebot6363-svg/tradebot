@@ -168,8 +168,25 @@ async def _update_settings(payload, persist_db, lock_held=False):
 
     from src.engine.registry import get_engine
     engine = get_engine()
+    live_risk_or_sizing_only = (
+        proposed["exchange"] == current_settings["exchange"]
+        and proposed["underlying"] == current_settings["underlying"]
+        and proposed["strike_step"] == current_settings["strike_step"]
+        and proposed["reference_ce_avg"] == current_settings["reference_ce_avg"]
+        and proposed["reference_pe_avg"] == current_settings["reference_pe_avg"]
+        and not (
+            proposed["trigger_window_start"] != current_settings["trigger_window_start"]
+            or proposed["trigger_window_end"] != current_settings["trigger_window_end"]
+        )
+    )
     if engine and callable(getattr(engine, "pair_edits_blocked", None)) and engine.pair_edits_blocked():
-        raise HTTPException(409, "Settings require a flat, reconciled engine")
+        can_live_risk_edit = (
+            live_risk_or_sizing_only
+            and callable(getattr(engine, "risk_edits_allowed", None))
+            and engine.risk_edits_allowed()
+        )
+        if not can_live_risk_edit:
+            raise HTTPException(409, "Settings require a flat, reconciled engine")
     pool_payload = strikes._to_dict(strikes.pool_config, storage=True)
     pool_payload["strategy_version"] = "paired_v1"
     pool_payload["ce_default_average"] = proposed["reference_ce_avg"]
@@ -246,7 +263,8 @@ async def _update_settings(payload, persist_db, lock_held=False):
             if callable(apply_fn):
                 params_applied_today = await apply_fn(proposed, **({"lock_held": True} if lock_held else {}))
             pool_fn = getattr(engine, "apply_strike_pool", None)
-            if params_applied_today and callable(pool_fn):
+            edits_blocked = callable(getattr(engine, "pair_edits_blocked", None)) and engine.pair_edits_blocked()
+            if params_applied_today and callable(pool_fn) and not edits_blocked:
                 await pool_fn(strikes.pool_config, **({"lock_held": True} if lock_held else {}))
     except Exception as update_err:
         from src.engine.trading_engine import TriggerWindowUpdateRejected, TriggerWindowValidationError

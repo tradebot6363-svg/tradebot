@@ -105,6 +105,28 @@ class DynamicPositionRiskManager:
         if new_sl > self.exchange_stop_loss:
             self.exchange_stop_loss = new_sl
 
+    def update_limits(
+        self,
+        stop_loss_points: Decimal,
+        target_points: Decimal,
+    ) -> Tuple[bool, Decimal, Decimal]:
+        """Dynamically update SL and target distances on an open position."""
+        if stop_loss_points <= 0 or target_points <= 0:
+            raise ValueError("stop_loss_points and target_points must be > 0")
+        old_sl = self.current_stop_loss
+        old_target = self.target_price
+        self.stop_loss_points = stop_loss_points
+        self.target_points = target_points
+        self.target_price = self.entry_price + target_points
+        base_sl = max(Decimal("0"), self.entry_price - stop_loss_points)
+        if self.is_trailing_active:
+            if base_sl > self.current_stop_loss:
+                self.current_stop_loss = base_sl
+        else:
+            self.current_stop_loss = base_sl
+        changed = (self.current_stop_loss != old_sl) or (self.target_price != old_target)
+        return changed, self.current_stop_loss, self.target_price
+
 
 
 def check_pre_trade(cfg: PreTradeRiskConfig, *, bid: Optional[Decimal], ask: Optional[Decimal],

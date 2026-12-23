@@ -374,9 +374,17 @@ class PositionRepository:
         return delta_qty
 
     @staticmethod
-    async def update_risk(session: AsyncSession, position_id: int, stop_loss: Decimal, highest: Decimal) -> None:
-        await session.execute(update(Position).where(Position.id == position_id)
-                              .values(current_stop_loss=stop_loss, highest_ltp_seen=highest))
+    async def update_risk(
+        session: AsyncSession,
+        position_id: int,
+        stop_loss: Decimal,
+        highest: Decimal,
+        target_price: Optional[Decimal] = None,
+    ) -> None:
+        values = {"current_stop_loss": stop_loss, "highest_ltp_seen": highest}
+        if target_price is not None:
+            values["target_price"] = target_price
+        await session.execute(update(Position).where(Position.id == position_id).values(**values))
         await session.commit()
 
     @staticmethod

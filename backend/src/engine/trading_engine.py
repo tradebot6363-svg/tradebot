@@ -390,11 +390,15 @@ class TradingEngine:
             await reconcile(list(instruments))
 
     async def apply_live_params(self, params: Dict[str, Any], lock_held: bool = False) -> bool:
-        """Apply live parameter updates while flat without altering window seal state."""
+        """Apply live parameter updates while flat, or live SL/target updates on open positions."""
         async with (nullcontext() if lock_held else self._lock):
             ctx = self.ctx
-            if not ctx or ctx.pending or ctx.positions or ctx.untracked_position:
+            if not ctx or ctx.pending or ctx.untracked_position:
                 return False
+            if ctx.positions:
+                if self._manual_entry_lock or self._health_entry_lock:
+                    return False
+                return await self._apply_live_risk_to_open_positions(ctx, params)
 
             if not ctx.broker_ready:
                 if ctx.skip_reason and ctx.skip_reason.startswith("No spot-index definition"):
@@ -921,6 +925,79 @@ class TradingEngine:
         ctx = self.ctx
         return (self._manual_entry_lock or self._health_entry_lock or
                 (ctx and (ctx.pending or ctx.positions or ctx.untracked_position)))
+
+    def risk_edits_allowed(self) -> bool:
+        ctx = self.ctx
+        return bool(
+            ctx
+            and not self._manual_entry_lock
+            and not self._health_entry_lock
+            and not ctx.pending
+            and not ctx.untracked_position
+        )
+
+    async def _apply_live_risk_to_open_positions(self, ctx: DayContext, params: Dict[str, Any]) -> bool:
+        try:
+            new_sl_pts = D(str(params.get("stop_loss_points", 0)))
+            new_target_pts = D(str(params.get("target_points", 0)))
+        except Exception:
+            return False
+        if new_sl_pts <= 0 or new_target_pts <= 0:
+            return False
+
+        if not ctx.params:
+            ctx.params = dict(self.get_params())
+        ctx.params["stop_loss_points"] = float(new_sl_pts)
+        ctx.params["target_points"] = float(new_target_pts)
+        if "lots" in params:
+            try:
+                new_lots = int(params["lots"])
+                if new_lots >= 1:
+                    ctx.params["lots"] = new_lots
+            except Exception:
+                pass
+
+        now = datetime.now(IST)
+        updated_any = False
+        for pos in list(ctx.positions.values()):
+            if pos.exiting:
+                continue
+            changed, new_sl, new_target = pos.risk.update_limits(new_sl_pts, new_target_pts)
+            if not changed:
+                continue
+            updated_any = True
+            async with self.session_factory() as s:
+                await PositionRepository.update_risk(
+                    s, pos.db_id, new_sl, pos.risk.highest_ltp_seen, target_price=new_target
+                )
+                if pos.sl_order is not None and new_sl != pos.risk.exchange_stop_loss:
+                    if await self.om.modify_exchange_stop_loss(s, pos.sl_order, new_sl, tick=pos.instrument.tick_size):
+                        pos.risk.exchange_stop_loss = new_sl
+                    else:
+                        cancelled = await self.om.cancel(s, pos.sl_order)
+                        old_status = await self.om.sync_order(s, pos.sl_order, now)
+                        if cancelled and old_status.status in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
+                            pos.sl_order = await self.om.place_exchange_stop_loss(
+                                s, now.date().isoformat(), pos.entry_ref, pos.symbol, pos.qty, new_sl,
+                                self._exchange(), tick=pos.instrument.tick_size,
+                            )
+                            if pos.sl_order is not None:
+                                pos.risk.exchange_stop_loss = new_sl
+                            else:
+                                self.log("CRITICAL", "RISK", "SL_REPLACE_FAILED",
+                                         f"{pos.symbol}: could not move exchange SL to {new_sl}; software SL only.")
+                        else:
+                            self.log("WARNING", "RISK", "SL_MODIFY_FAILED",
+                                     f"{pos.symbol}: exchange SL modify failed; software SL updated to {new_sl}.")
+            self.log(
+                "INFO",
+                "RISK",
+                "LIVE_RISK_UPDATED",
+                f"{pos.symbol}: SL -> {new_sl} ({new_sl_pts} pts) | target -> {new_target} ({new_target_pts} pts)",
+            )
+        if updated_any:
+            await self._publish()
+        return True
 
     async def apply_strike_pool(self, config: StrikePoolConfig, publish=None, lock_held: bool = False,
                                 window_reference: Optional[Decimal] = None) -> None:

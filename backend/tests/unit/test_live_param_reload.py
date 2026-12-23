@@ -442,3 +442,107 @@ def test_window_replacement_allows_next_trade_while_same_window_stays_sealed(tmp
             await test_engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_live_risk_update_modifies_open_position_sl_and_target(tmp_path):
+    today = _trading_day()
+
+    async def scenario():
+        test_engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'live_risk.db').as_posix()}")
+        async with test_engine.begin() as conn:
+            await conn.run_sync(models.Base.metadata.create_all)
+        test_session_factory = async_sessionmaker(test_engine, expire_on_commit=False)
+
+        data = _MultiExchangeFakeData(today)
+        data.spots["Nifty 50"] = D("25050")
+        for inst in data.nfo_insts:
+            if inst.name == "NIFTY":
+                if inst.instrument_type == "CE":
+                    data.opt_open[inst.tradingsymbol] = D("90")
+                    data.opt[inst.tradingsymbol] = D("60")
+                else:
+                    data.opt_open[inst.tradingsymbol] = D("120")
+                    data.opt[inst.tradingsymbol] = D("70")
+        data.opt["NIFTY25050CE"] = D("95")
+
+        broker = PaperBrokerAdapter(global_settings.paper_engine, data_source=data)
+        clock = SimulatedClock(datetime.combine(today, datetime.min.time()).replace(hour=8, minute=55, tzinfo=IST))
+        state: dict = {}
+        logs: List[tuple] = []
+        params = {
+            "lots": 1,
+            "stop_loss_points": 20.0,
+            "target_points": 40.0,
+            "exchange": "NFO",
+            "underlying": "NIFTY",
+            "strike_step": 50,
+            "trigger_window_start": "09:15",
+            "trigger_window_end": "09:30",
+        }
+        pool = StrikePoolConfig(
+            ce_slots=[StrikeSlot(InstrumentSide.CE, offset, D("100")) for offset in (0, 50, -50)],
+            pe_slots=[StrikeSlot(InstrumentSide.PE, offset, D("100")) for offset in (0, 50, -50)],
+            strategy_version="paired_v1",
+        )
+        notifier = type("N", (), {"send_message": lambda self, text: asyncio.sleep(0)})()
+
+        engine = TradingEngine(
+            global_settings,
+            broker,
+            clock,
+            notifier,
+            state,
+            get_params=lambda: params,
+            get_pool=lambda: pool,
+            log=lambda *a: logs.append(a),
+            session_factory=test_session_factory,
+            sink=_NullSink(),
+            poll_interval=1.0,
+        )
+
+        async def at(hh: int, mm: int, ss: int = 0):
+            clock.set_time(datetime.combine(today, datetime.min.time()).replace(hour=hh, minute=mm, second=ss, tzinfo=IST))
+            data.observed_at = clock.now()
+            await engine.step()
+
+        try:
+            await engine.initialize()
+            await at(9, 0)
+            await at(9, 15, 0)
+            await at(9, 15, 1)
+            data.opt["NIFTY25050CE"] = D("128")
+            await at(9, 15, 2)
+            await at(9, 15, 3)
+
+            assert engine.fsm.current_state == BotState.POSITION_ACTIVE
+            pos = engine.ctx.position
+            assert pos is not None
+            entry = pos.entry_price
+            assert pos.risk.current_stop_loss == entry - D("20")
+            assert pos.risk.target_price == entry + D("40")
+
+            # Live update while position is active: tighten SL to 10 pts, target to 15 pts, lots to 2
+            applied = await engine.apply_live_params({**params, "lots": 2, "stop_loss_points": 10.0, "target_points": 15.0})
+            assert applied is True
+            assert engine.ctx.params["lots"] == 2
+            assert pos.risk.current_stop_loss == entry - D("10")
+            assert pos.risk.target_price == entry + D("15")
+            assert pos.risk.exchange_stop_loss == entry - D("10")
+            assert state["position"]["current_sl"] == float(entry - D("10"))
+            assert state["position"]["target"] == float(entry + D("15"))
+
+            # Verify DB Position row also reflects the updated SL & target
+            async with test_session_factory() as sess:
+                row = await sess.get(models.Position, pos.db_id)
+                assert D(row.current_stop_loss) == entry - D("10")
+                assert D(row.target_price) == entry + D("15")
+
+            # Price reaching the new target (entry + 15) should exit immediately with TARGET_HIT
+            data.opt["NIFTY25050CE"] = entry + D("15")
+            await at(9, 15, 5)
+            assert engine.ctx.position is None
+            assert any(l[2] == "TARGET_HIT" for l in logs)
+        finally:
+            await test_engine.dispose()
+
+    asyncio.run(scenario())
