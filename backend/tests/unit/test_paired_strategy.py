@@ -67,11 +67,12 @@ def test_blocked_comparisons(spot, opens, ce, pe):
         assert not poll(sel, sec, spot, ce[sec], pe[sec], opens)
 
 
-def test_open_above_average_enters_when_ltp_above_open_and_average():
+def test_open_at_or_above_average_skips_even_when_ltp_above_open_and_average():
     sel = selector((0,))
     assert not poll(sel, 0, 26020, 151, 130, (150, 150))
     sig = poll(sel, 1, 26020, 152, 129, (150, 150))
-    assert sig is not None and sig.symbol == "NIFTY26000CE"
+    assert sig is None
+    assert sel._status["NIFTY26000CE"] == "Skipped: candidate average <= open"
 
 
 def test_only_matching_opposite_confirms():
@@ -486,7 +487,7 @@ def test_client_examples_require_above_open_and_average(side, spot, opens, first
 def test_client_example_c_rejects_below_open_and_accepts_above_open():
     sel = selector((0,), confirm_ticks=1)
     for slot in sel.slots:
-        slot.average = D("144.90")
+        slot.average = D("155.00")
     assert not poll(sel, 0, 26000, "140", "120", ("154.25", "132.40"))
     assert sel._status["NIFTY26000CE"] == "Waiting for candidate above open and average"
     sig = poll(sel, 1, 26000, "160", "120", ("154.25", "132.40"))

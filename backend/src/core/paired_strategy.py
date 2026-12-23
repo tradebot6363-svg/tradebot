@@ -136,7 +136,7 @@ class PairedSelector(MultiStrikeSelector):
         if any(leg.timestamp is None or (now - leg.timestamp).total_seconds() < 0 or
                (now - leg.timestamp).total_seconds() > limit for leg in (primary, confirmation)):
             return False, "Confirmation expired"
-        if not (candidate.ltp > candidate_open and candidate.ltp > slot.average):
+        if not (slot.average > candidate_open and candidate.ltp > candidate_open and candidate.ltp > slot.average):
             return False, "Candidate premium condition changed"
         if not (opposite.ltp < opposite_open and opposite.ltp < other.average):
             return False, "Opposite premium condition changed"
@@ -234,9 +234,13 @@ class PairedSelector(MultiStrikeSelector):
                     leg.count = 0
                 new = sym in new_symbols
                 if slot is candidate:
+                    avg_gt_open = avg > op
                     first, second = q.ltp > op, q.ltp > avg
-                    valid = first and second
-                    status = "Confirming candidate" if valid else "Waiting for candidate above open and average"
+                    valid = avg_gt_open and first and second
+                    if not avg_gt_open:
+                        status = "Skipped: candidate average <= open"
+                    else:
+                        status = "Confirming candidate" if valid else "Waiting for candidate above open and average"
                 else:
                     first, second = q.ltp < op, q.ltp < avg
                     valid = first and second
