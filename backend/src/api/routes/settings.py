@@ -29,7 +29,7 @@ SESSION_STATES = {"INPUT_LOCKED", "PREPARING_SESSION", "CONNECTING_FEED", "WAITI
 class SettingsUpdateRequest(BaseModel):
     reference_ce_avg: Decimal = Field(..., gt=0)
     reference_pe_avg: Decimal = Field(..., gt=0)
-    lots: int = Field(default=1, ge=1, le=10)
+    lots: int = Field(default=1, ge=1, le=50)
     stop_loss_points: Decimal = Field(default=Decimal("20.0"), gt=0)
     target_points: Decimal = Field(default=Decimal("40.0"), gt=0)
     summary: str = "User parameter update"
