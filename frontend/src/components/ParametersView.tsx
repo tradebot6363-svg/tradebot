@@ -275,7 +275,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
             <input
               type="number"
               min="0.01"
-              step="0.5"
+              step="any"
               value={ceAvg}
               onChange={(e) => setCeAvg(e.target.value === '' ? '' : parseFloat(e.target.value))}
               required
@@ -289,7 +289,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
             <input
               type="number"
               min="0.01"
-              step="0.5"
+              step="any"
               value={peAvg}
               onChange={(e) => setPeAvg(e.target.value === '' ? '' : parseFloat(e.target.value))}
               required

@@ -218,7 +218,7 @@ export const StrikePoolPanel: React.FC<{ refreshKey?: number; onSaved?: () => vo
         <div className="border-t border-slate-100 bg-slate-50/70 p-4">
           <div className="max-w-sm">
             <label className="mb-1.5 block text-xs font-semibold text-slate-600">Default {isCall ? 'CE' : 'PE'} average premium</label>
-            <input type="number" min="0.01" step="0.05" value={Number.isNaN(isCall ? pool.ce_default_average : pool.pe_default_average) ? '' : (isCall ? pool.ce_default_average : pool.pe_default_average)} onChange={e => { setPool({ ...pool, [isCall ? 'ce_default_average' : 'pe_default_average']: e.target.value === '' ? NaN : Number(e.target.value) }); setMsg(''); setErrors([]); }} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" />
+            <input type="number" min="0.01" step="any" value={Number.isNaN(isCall ? pool.ce_default_average : pool.pe_default_average) ? '' : (isCall ? pool.ce_default_average : pool.pe_default_average)} onChange={e => { setPool({ ...pool, [isCall ? 'ce_default_average' : 'pe_default_average']: e.target.value === '' ? NaN : Number(e.target.value) }); setMsg(''); setErrors([]); }} className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-mono text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" />
             <p className="mt-1 text-[11px] text-slate-400">Existing saved default; each enabled pair requires an explicit matching average.</p>
           </div>
         </div>
