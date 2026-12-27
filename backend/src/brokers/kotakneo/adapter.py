@@ -292,11 +292,15 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
         self._instruments_exchange: Optional[str] = None
         self._symbol_token_map: Dict[str, str] = {}
         self._order_meta: Dict[str, Dict[str, str]] = {}
+        self._auth_lock = asyncio.Lock()
         self.quote_diagnostics = None
 
     def _http(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=20.0)
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
         return self._client
 
     def _to_segment(self, exchange: str) -> str:
@@ -326,33 +330,61 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
             "Content-Type": "application/json",
         }
 
+    @staticmethod
+    def _is_session_error(payload: Any) -> bool:
+        if not isinstance(payload, dict) or payload.get("stat") != "Not_Ok":
+            return False
+        msg = str(payload.get("emsg") or payload.get("message") or payload.get("errMsg") or "").lower()
+        return any(k in msg for k in ("session", "token", "unauthorized", "invalid auth", "expired", "relogin"))
+
+    async def _reauthenticate_once(self) -> bool:
+        async with self._auth_lock:
+            logger.warning("Kotak Neo session expired/unauthorized; refreshing session.")
+            return await self.authenticate()
+
     async def _post_jdata(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         if self._session is None:
             raise RuntimeError("Kotak Neo session is not authenticated.")
-        url = f"{self._session.base_url}{path}"
-        resp = await self._http().post(
-            url,
-            headers=self._trading_headers(),
-            data={"jData": json.dumps(payload, separators=(",", ":"))},
-        )
-        resp.raise_for_status()
-        body = resp.json()
-        return body if isinstance(body, dict) else {"data": body}
+        for attempt in range(2):
+            url = f"{self._session.base_url}{path}"
+            resp = await self._http().post(
+                url,
+                headers=self._trading_headers(),
+                data={"jData": json.dumps(payload, separators=(",", ":"))},
+            )
+            if resp.status_code in (401, 403) and attempt == 0:
+                if await self._reauthenticate_once():
+                    continue
+            resp.raise_for_status()
+            body = resp.json()
+            if attempt == 0 and path != "/quick/order/rule/ms/place" and self._is_session_error(body):
+                if await self._reauthenticate_once():
+                    continue
+            return body if isinstance(body, dict) else {"data": body}
+        raise RuntimeError("Kotak Neo request failed after session refresh.")
 
     async def _get_trading(self, path: str) -> Dict[str, Any]:
         if self._session is None:
             raise RuntimeError("Kotak Neo session is not authenticated.")
-        url = f"{self._session.base_url}{path}"
-        headers = {
-            "accept": "application/json",
-            "Auth": self._session.session_token,
-            "Sid": self._session.session_sid,
-            "neo-fin-key": "neotradeapi",
-        }
-        resp = await self._http().get(url, headers=headers)
-        resp.raise_for_status()
-        body = resp.json()
-        return body if isinstance(body, dict) else {"data": body}
+        for attempt in range(2):
+            url = f"{self._session.base_url}{path}"
+            headers = {
+                "accept": "application/json",
+                "Auth": self._session.session_token,
+                "Sid": self._session.session_sid,
+                "neo-fin-key": "neotradeapi",
+            }
+            resp = await self._http().get(url, headers=headers)
+            if resp.status_code in (401, 403) and attempt == 0:
+                if await self._reauthenticate_once():
+                    continue
+            resp.raise_for_status()
+            body = resp.json()
+            if attempt == 0 and self._is_session_error(body):
+                if await self._reauthenticate_once():
+                    continue
+            return body if isinstance(body, dict) else {"data": body}
+        raise RuntimeError("Kotak Neo request failed after session refresh.")
 
     # ------------------------------------------------------------------ auth
     async def authenticate(self) -> bool:
@@ -474,13 +506,23 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
         for i in range(0, len(queries), 25):
             batch = queries[i : i + 25]
             encoded = ",".join(quote(q, safe="|") for q in batch)
-            url = f"{self._session.base_url}/script-details/1.0/quotes/neosymbol/{encoded}/all"
-            try:
-                resp = await self._http().get(url, headers=self._data_headers())
-                resp.raise_for_status()
-                payload = resp.json()
-            except Exception as exc:
-                logger.warning("Kotak Neo quote fetch failed: %s", exc)
+            payload = None
+            for attempt in range(2):
+                url = f"{self._session.base_url}/script-details/1.0/quotes/neosymbol/{encoded}/all"
+                try:
+                    resp = await self._http().get(url, headers=self._data_headers(), timeout=5.0)
+                    if resp.status_code in (401, 403) and attempt == 0 and await self._reauthenticate_once():
+                        continue
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    if attempt == 0 and self._is_session_error(payload) and await self._reauthenticate_once():
+                        continue
+                    break
+                except Exception as exc:
+                    logger.warning("Kotak Neo quote fetch failed: %s", exc)
+                    payload = None
+                    break
+            if payload is None:
                 continue
 
             rows = payload if isinstance(payload, list) else payload.get("data", []) if isinstance(payload, dict) else []
@@ -674,10 +716,10 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                         "tk": str(row.instrument_token or self._symbol_token_map.get(row.tradingsymbol, "")),
                         "tt": self.SIDE_MAP[row.transaction_type],
                         "pc": "MIS",
-                        "pt": "L",
+                        "pt": "SL" if row.trigger_price is not None else "L",
                         "qt": str(row.quantity),
-                        "pr": str(float(row.average_price)) if row.average_price is not None else "0",
-                        "tp": str(float(row.trigger_price)) if row.trigger_price is not None else "0",
+                        "pr": f"{float(row.average_price):.2f}" if row.average_price is not None else "0",
+                        "tp": f"{float(row.trigger_price):.2f}" if row.trigger_price is not None else "0",
                     }
         except Exception as exc:
             logger.warning("Could not recover Kotak Neo order metadata for %s: %s", order_id, exc)
@@ -782,9 +824,18 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
             return OrderStatusInfo(order_id=order_id, status=BrokerOrderStatus.UNKNOWN, message="Not authenticated")
         try:
             res = await self._post_jdata("/quick/order/history", {"nOrdNo": order_id})
-            rows = res.get("data") or []
-            if rows and isinstance(rows, list):
-                latest = rows[0] if isinstance(rows[0], dict) else {}
+            rows = [r for r in (res.get("data") or []) if isinstance(r, dict)]
+            if rows:
+                terminal_states = {
+                    BrokerOrderStatus.COMPLETE,
+                    BrokerOrderStatus.REJECTED,
+                    BrokerOrderStatus.CANCELLED,
+                }
+                def _row_rank(r: Dict[str, Any]) -> tuple:
+                    st = _map_order_status(r.get("ordSt"))
+                    is_term = 2 if st in terminal_states else (1 if st == BrokerOrderStatus.PARTIALLY_FILLED else 0)
+                    return (is_term, _to_int(r.get("fldQty"), 0))
+                latest = max(rows, key=_row_rank)
                 avg = _to_decimal(latest.get("avgPrc"))
                 if avg is not None and avg <= 0:
                     avg = None

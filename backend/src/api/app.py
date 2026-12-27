@@ -109,7 +109,7 @@ async def broadcast_state():
     payload = monitor.safe_state_json({"type": "STATE_UPDATE", "data": monitor.state_cache})
     clients = list(connected_clients)
     results = await asyncio.gather(
-        *(asyncio.wait_for(client.send_text(payload), timeout=2.0) for client in clients),
+        *(asyncio.wait_for(client.send_text(payload), timeout=0.5) for client in clients),
         return_exceptions=True,
     )
     for client, res in zip(clients, results):

@@ -312,7 +312,7 @@ export const ParametersView: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
               required
               className="w-full bg-[#070a0f] border border-slate-700 rounded-lg px-3.5 py-2 text-sm text-white mono focus:border-blue-500 focus:outline-none"
             />
-            <span className="text-[11px] text-slate-500 mt-1 block">Position sizing quantity (1–50 lots)</span>
+            <span className="text-[11px] text-slate-500 mt-1 block">Position sizing quantity (1–50 lots; NIFTY live exchange freeze limit is 27 lots/order)</span>
           </div>
 
           <div>

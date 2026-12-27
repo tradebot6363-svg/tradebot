@@ -333,3 +333,55 @@ def test_kotakneo_broker_route_status_and_test_connection(monkeypatch):
             global_settings.KOTAKNEO_MPIN,
             global_settings.KOTAKNEO_TOTP_SECRET,
         ) = orig
+
+
+def test_kotakneo_order_history_picks_terminal_row_and_reauths_on_401():
+    auth_calls = {"count": 0}
+    pos_calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/quick/order/history"):
+            return httpx.Response(
+                200,
+                json={
+                    "stat": "Ok",
+                    "data": [
+                        {"nOrdNo": "K1", "ordSt": "open pending", "fldQty": 0, "avgPrc": "0"},
+                        {"nOrdNo": "K1", "ordSt": "open", "fldQty": 0, "avgPrc": "0"},
+                        {"nOrdNo": "K1", "ordSt": "complete", "fldQty": 65, "avgPrc": "152.10"},
+                    ],
+                },
+            )
+        if path.endswith("/quick/user/positions"):
+            pos_calls["count"] += 1
+            if pos_calls["count"] == 1:
+                return httpx.Response(401, json={"stat": "Not_Ok", "emsg": "Session expired"})
+            return httpx.Response(200, json={"stat": "Ok", "data": []})
+        return httpx.Response(404)
+
+    async def run():
+        from src.brokers.kotakneo.auth import KotakNeoSession
+        adapter = KotakNeoBrokerAdapter("k", "UCC1", "9876543210", "123456", "JBSWY3DPEHPK3PXP")
+        adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        adapter._session = KotakNeoSession("tok1", "sid1", "https://neo.example.com", "k", "UCC1")
+
+        async def fake_auth(**kwargs):
+            auth_calls["count"] += 1
+            return KotakNeoSession("tok2", "sid2", "https://neo.example.com", "k", "UCC1")
+
+        adapter.auth.create_session = fake_auth
+        try:
+            st = await adapter.get_order_status("K1")
+            assert st.status == BrokerOrderStatus.COMPLETE
+            assert st.filled_qty == 65
+            assert st.average_price == Decimal("152.10")
+
+            positions = await adapter.get_positions()
+            assert positions == []
+            assert auth_calls["count"] == 1
+            assert pos_calls["count"] == 2
+        finally:
+            await adapter.logout()
+
+    asyncio.run(run())

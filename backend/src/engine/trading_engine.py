@@ -29,7 +29,7 @@ from src.brokers.base import IBrokerAdapter
 from src.brokers.models import BrokerOrderStatus, InstrumentInfo, Quote
 from src.core.calendar import is_trading_day
 from src.core.charges import round_trip_charges, partial_exit_charges
-from src.core.clock import IClock, IST
+from src.core.clock import IClock, IST, RealClock
 from src.core.entry_guard import EntryGuard
 from src.core.conditions import InstrumentSide
 from src.storage.models import Signal, TradingWindowState
@@ -114,6 +114,7 @@ class DayContext:
         self.spot_open: Optional[Decimal] = None
         self.window_reference: Optional[Decimal] = None
         self.saved_aborts: set[InstrumentSide] = set()
+        self.realized_net_today: Optional[Decimal] = None
 
     @property
     def position(self) -> Optional[ActivePosition]:
@@ -524,10 +525,17 @@ class TradingEngine:
     async def run_forever(self) -> None:
         self._running = True
         self._started_at = self.clock.now()
+        real_clock = isinstance(self.clock, RealClock)
         while self._running:
+            started = monotonic_time.monotonic()
             await self.step()
             if self._running:
-                await self.clock.sleep(self.poll_interval)
+                if real_clock:
+                    elapsed = monotonic_time.monotonic() - started
+                    sleep_for = max(0.05, float(self.poll_interval) - elapsed)
+                else:
+                    sleep_for = self.poll_interval
+                await self.clock.sleep(sleep_for)
 
     def stop(self) -> None:
         self._running = False
@@ -878,6 +886,10 @@ class TradingEngine:
                         risk.highest_ltp_seen = D(row.highest_ltp_seen)
                         risk.is_trailing_active = risk.current_stop_loss > D(row.entry_price) - risk.stop_loss_points
                         sl_row = await OrderRepository.find_open_sl(s, row.trading_date, row.symbol)
+                        if sl_row and sl_row.trigger_price is not None:
+                            risk.exchange_stop_loss = D(sl_row.trigger_price)
+                        elif sl_row is not None:
+                            risk.exchange_stop_loss = risk.current_stop_loss
                         sl = PlacedOrder(sl_row.broker_order_id, sl_row.id, BrokerOrderStatus.TRIGGER_PENDING) if sl_row and sl_row.broker_order_id else None
                         entry_order = await s.get(Order, row.entry_order_id) if row.entry_order_id else None
                         recovered_window_end = (entry_order.trigger_window_end if entry_order and entry_order.trigger_window_end
@@ -1174,7 +1186,7 @@ class TradingEngine:
                 self.sink.record_tick(now, sym, q.ltp)
             await self.broker.on_market_data(quotes)
             if len(self.sink._buffer) > 20000:
-                self.sink.flush_to_disk(now.date().isoformat())
+                await asyncio.to_thread(self.sink.flush_to_disk, now.date().isoformat())
         requested = self._poll_set()
         missing_symbols = [inst.tradingsymbol for inst in requested if inst.tradingsymbol not in quotes]
         healthy = not missing_symbols and (self.feed.check_feed_health() if (quotes or self.feed.last_tick_time) else True)
@@ -1517,9 +1529,10 @@ class TradingEngine:
         self.fsm.transition_to(BotState.ORDER_SUBMITTED, reason=f"Signal {signal.symbol}")
         self.log("INFO", "RACE_ARBITER", "SIGNAL_WON", f"{signal.symbol} @ {signal.trigger_price} | {signal.reason}")
         eo = self.settings.order_execution
+        entry_trigger = max(signal.trigger_price, q.ask) if (q.ask is not None and q.ask > 0) else signal.trigger_price
         async with self.session_factory() as s:
             placed = await self.om.execute_entry(
-                s, now.date().isoformat(), signal.symbol, qty, eo.order_type, signal.trigger_price,
+                s, now.date().isoformat(), signal.symbol, qty, eo.order_type, entry_trigger,
                 eo.limit_buffer_points, params.get("exchange", "NFO"), max_entries=self.guard.max_trades_per_day, tick=inst.tick_size,
                 window_start=self.arbiter.window_start, window_end=self.arbiter.window_end,
                 pre_dispatch=pre_dispatch)
@@ -1562,8 +1575,7 @@ class TradingEngine:
                 return
             if info.status == BrokerOrderStatus.PARTIALLY_FILLED and info.filled_qty > 0:
                 # Cancel the unfilled remainder, then protect the broker-confirmed filled quantity.
-                cancel_ok = await self.om.cancel(s, pend.placed)
-                terminal = await self.om.sync_order(s, pend.placed, now)
+                cancel_ok, terminal = await self._cancel_and_confirm(s, pend.placed, now)
                 if cancel_ok and terminal.status in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.COMPLETE):
                     await self._open_position(s, now, pend, terminal.average_price or info.average_price, terminal.filled_qty or info.filled_qty)
                 else:
@@ -1580,8 +1592,7 @@ class TradingEngine:
                 return
             # still resting: cancel once the trigger window is over (unfilled_0920_action = CANCEL)
             if now.time() >= _t(self.arbiter.window_end):
-                cancelled = await self.om.cancel(s, pend.placed)
-                info = await self.om.sync_order(s, pend.placed, now)
+                _cancelled, info = await self._cancel_and_confirm(s, pend.placed, now)
                 if info.status == BrokerOrderStatus.COMPLETE:      # filled while we were cancelling
                     await self._open_position(s, now, pend, info.average_price, info.filled_qty)
                     return
@@ -1656,17 +1667,41 @@ class TradingEngine:
         q = quotes.get(pos.symbol)
         if q:
             pos.last_ltp = q.ltp
-        # did the exchange SL already fire?
+        # did the exchange SL already fire, partially fill, or disappear?
         if pos.sl_order and (pos.last_sl_check is None or (now - pos.last_sl_check).total_seconds() >= 3):
             pos.last_sl_check = now
             async with self.session_factory() as s:
                 info = await self.om.sync_order(s, pos.sl_order, now)
-            if info.status == BrokerOrderStatus.COMPLETE:
-                if not info.average_price or info.average_price <= 0 or info.filled_qty != pos.qty:
-                    self._lock_uncertain_fill(pos.symbol, pos.db_id)
+                if info.status == BrokerOrderStatus.COMPLETE:
+                    if not info.average_price or info.average_price <= 0 or info.filled_qty != pos.qty:
+                        self._lock_uncertain_fill(pos.symbol, pos.db_id)
+                        return
+                    await self._finalize_exit(now, info.average_price, "EXCHANGE_SL", pos)
                     return
-                await self._finalize_exit(now, info.average_price, "EXCHANGE_SL", pos)
-                return
+                if info.status in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
+                    if info.filled_qty and info.filled_qty > 0 and info.average_price and info.average_price > 0:
+                        if info.filled_qty >= pos.qty:
+                            await self._finalize_exit(now, info.average_price, "EXCHANGE_SL", pos)
+                            return
+                        await self._apply_sl_partial_fill(s, now, pos, info.filled_qty, info.average_price)
+                        if pos.qty <= 0:
+                            await self._finalize_exit(now, info.average_price, "EXCHANGE_SL", pos)
+                            return
+                    old_status = info.status.value
+                    pos.sl_order = None
+                    self.log(
+                        "CRITICAL",
+                        "RISK",
+                        f"EXCHANGE_SL_{old_status}",
+                        f"{pos.symbol}: protective exchange SL is {old_status} ({info.message or 'no reason'}); restoring protection.",
+                    )
+                    await self._restore_sl(s, now, pos, self._exchange())
+                    await self._notify(f"TradeBot: EXCHANGE SL {old_status} for {pos.symbol} - restoring protection")
+                elif info.status == BrokerOrderStatus.PARTIALLY_FILLED and info.filled_qty > 0 and info.average_price and info.average_price > 0:
+                    await self._apply_sl_partial_fill(s, now, pos, info.filled_qty, info.average_price)
+                    if pos.qty <= 0:
+                        await self._finalize_exit(now, info.average_price, "EXCHANGE_SL", pos)
+                        return
         if now.time() >= sq_t:
             await self._exit(now, "AUTO_SQUAREOFF", pos)
             return
@@ -1677,8 +1712,10 @@ class TradingEngine:
             return
         if q is None:
             return
-        async with self.session_factory() as s:
-            realized = await PositionRepository.realized_net_today(s, now.date().isoformat())
+        if self.ctx.realized_net_today is None:
+            async with self.session_factory() as s:
+                self.ctx.realized_net_today = await PositionRepository.realized_net_today(s, now.date().isoformat())
+        realized = self.ctx.realized_net_today
         # Daily loss is an account/strategy-level limit: include every managed open
         # contract, not only the position currently being iterated.
         unreal = Decimal("0")
@@ -1703,6 +1740,54 @@ class TradingEngine:
     def _exchange(self) -> str:
         return (self.ctx.params or self.get_params()).get("exchange", "NFO")
 
+    async def _cancel_and_confirm(self, session, placed: PlacedOrder, now: datetime) -> tuple[bool, Any]:
+        """Cancel an order and poll briefly for exchange cancel confirmation before giving up."""
+        clock = getattr(self, "clock", None)
+        cancel_ack = await self.om.cancel(session, placed)
+        status = await self.om.sync_order(session, placed, clock.now() if clock else now)
+        if cancel_ack and status.status in (BrokerOrderStatus.OPEN, BrokerOrderStatus.TRIGGER_PENDING):
+            for _ in range(3):
+                await (clock.sleep(0.15) if clock else asyncio.sleep(0.15))
+                status = await self.om.sync_order(session, placed, clock.now() if clock else now)
+                if status.status not in (BrokerOrderStatus.OPEN, BrokerOrderStatus.TRIGGER_PENDING):
+                    break
+        return cancel_ack, status
+
+    async def _apply_sl_partial_fill(
+        self, session, now: datetime, pos: ActivePosition, cum_qty: int, cum_avg: Decimal
+    ) -> None:
+        account_key = self._account_key()
+        prior_qty, prior_value = await PositionRepository.exit_allocation_basis(
+            session, pos.db_id, self.settings.BROKER_TYPE, account_key, pos.sl_order.broker_order_id
+        )
+        delta_qty = max(0, cum_qty - prior_qty)
+        if delta_qty <= 0:
+            return
+        if delta_qty > pos.qty:
+            self._lock_uncertain_fill(pos.symbol, pos.db_id)
+            return
+        delta_price = (Decimal(cum_qty) * Decimal(cum_avg) - prior_value) / Decimal(delta_qty)
+        position_row = await session.get(Position, pos.db_id)
+        initial_qty = int((position_row.initial_quantity if position_row else None) or pos.qty)
+        fee = partial_exit_charges(
+            pos.entry_price, delta_price, delta_qty, initial_qty,
+            self.settings.paper_engine, first_fill_for_exit_order=(prior_qty == 0),
+        ).total
+        applied = await PositionRepository.apply_exit_cumulative(
+            session, pos.db_id, self.settings.BROKER_TYPE, account_key,
+            pos.sl_order.broker_order_id, cum_qty, cum_avg, now, fee,
+        )
+        if applied:
+            pos.qty -= applied
+            if self.ctx:
+                self.ctx.realized_net_today = None
+            self.log(
+                "WARNING",
+                "EXECUTION",
+                "PARTIAL_SL_ALLOCATED",
+                f"{pos.symbol}: allocated {applied} SL exit units @ {delta_price}; remaining {pos.qty}.",
+            )
+
     async def _ratchet(self, now: datetime, pos: ActivePosition, new_sl: Decimal) -> None:
         async with self.session_factory() as s:
             await PositionRepository.update_risk(s, pos.db_id, new_sl, pos.risk.highest_ltp_seen)
@@ -1715,8 +1800,7 @@ class TradingEngine:
                 self.log("INFO", "RISK", "TRAILING_SL_RATCHET", f"{pos.symbol}: SL -> {new_sl}")
                 return
             # Never place a replacement until broker confirms the old SL is terminal.
-            cancelled = await self.om.cancel(s, pos.sl_order)
-            old_status = await self.om.sync_order(s, pos.sl_order, now)
+            cancelled, old_status = await self._cancel_and_confirm(s, pos.sl_order, now)
             if not cancelled or old_status.status not in (BrokerOrderStatus.CANCELLED, BrokerOrderStatus.REJECTED):
                 self.log("CRITICAL", "RISK", "SL_REPLACEMENT_BLOCKED",
                          f"{pos.symbol}: old SL cancellation is unconfirmed; replacement suppressed.")
@@ -1755,13 +1839,28 @@ class TradingEngine:
                         return False
                 exit_quotes = await self.broker.get_quotes([pos.instrument])
                 quote = exit_quotes.get(pos.symbol)
-                if quote is None or quote.bid is None or quote.bid <= 0:
+                ref_bid: Optional[Decimal] = None
+                if quote is not None:
+                    if quote.bid is not None and quote.bid > 0:
+                        ref_bid = quote.bid
+                    elif quote.ltp is not None and quote.ltp > 0:
+                        timeout = self.settings.system.stale_feed_timeout_seconds
+                        clock = getattr(self, "clock", None)
+                        checked_at = clock.now() if clock else now
+                        if quote.observed_at is None or 0 <= (checked_at - quote.observed_at).total_seconds() <= timeout:
+                            ref_bid = quote.ltp
+                            self.log(
+                                "WARNING",
+                                "EXECUTION",
+                                "EXIT_BID_FALLBACK_LTP",
+                                f"{pos.symbol}: depth bid missing; using fresh LTP {ref_bid} for {reason} exit.",
+                            )
+                if ref_bid is None or ref_bid <= 0:
                     self.log("CRITICAL", "EXECUTION", "EXIT_NO_BID", f"{pos.symbol}: fresh bid unavailable; refusing blind exit submission.")
                     return False
                 # Cancel the exchange SL before submitting a separate sell.
                 if pos.sl_order:
-                    cancel_ack = await self.om.cancel(s, pos.sl_order)
-                    sl_state = await self.om.sync_order(s, pos.sl_order, now)
+                    cancel_ack, sl_state = await self._cancel_and_confirm(s, pos.sl_order, now)
                     if sl_state.status == BrokerOrderStatus.COMPLETE:
                         if not sl_state.average_price or sl_state.average_price <= 0 or sl_state.filled_qty != pos.qty:
                             self._lock_uncertain_fill(pos.symbol, pos.db_id)
@@ -1803,7 +1902,7 @@ class TradingEngine:
                                 return True
                     pos.sl_order = None
                 placed = await self.om.place_exit(s, now.date().isoformat(), pos.entry_ref, pos.symbol,
-                                                  pos.qty, exchange, reason, quote.bid,
+                                                  pos.qty, exchange, reason, ref_bid,
                                                   tick=pos.instrument.tick_size)
                 if placed is None:
                     if self._manual_entry_lock or self.ctx.untracked_position:
@@ -1815,8 +1914,9 @@ class TradingEngine:
                     await self._restore_sl(s, now, pos, exchange)
                     return False
                 price = None
+                clock = getattr(self, "clock", None)
                 for _ in range(10):
-                    info = await self.om.sync_order(s, placed, now)
+                    info = await self.om.sync_order(s, placed, clock.now() if clock else now)
                     if info.status == BrokerOrderStatus.COMPLETE:
                         if not info.average_price or info.average_price <= 0 or info.filled_qty != pos.qty:
                             self._lock_uncertain_fill(pos.symbol, pos.db_id)
@@ -1825,11 +1925,10 @@ class TradingEngine:
                         break
                     if info.status in (BrokerOrderStatus.REJECTED, BrokerOrderStatus.CANCELLED, BrokerOrderStatus.UNKNOWN):
                         break
-                    await self.clock.sleep(0.5)
+                    await (clock.sleep(0.5) if clock else asyncio.sleep(0.5))
                 if price is None:
                     # First stop the still-working exit. Never submit a replacement while its status is uncertain.
-                    cancel_ok = await self.om.cancel(s, placed)
-                    terminal = await self.om.sync_order(s, placed, now)
+                    cancel_ok, terminal = await self._cancel_and_confirm(s, placed, clock.now() if clock else now)
                     if terminal.status == BrokerOrderStatus.COMPLETE:
                         if not terminal.average_price or terminal.average_price <= 0 or terminal.filled_qty != pos.qty:
                             self._lock_uncertain_fill(pos.symbol, pos.db_id)
@@ -1871,6 +1970,7 @@ class TradingEngine:
                             # Keep in-memory risk quantity aligned with the durable ledger
                             # even if the following broker position query is unavailable.
                             pos.qty -= applied
+                            self.ctx.realized_net_today = None
                             self.log("WARNING", "EXECUTION", "PARTIAL_EXIT_ALLOCATED",
                                      f"{pos.symbol}: allocated {applied} exit units @ {delta_price}; fees {fee}.")
                     try:
@@ -1958,6 +2058,7 @@ class TradingEngine:
         charges = round_trip_charges(pos.entry_price, price, pos.qty, self.settings.paper_engine).total
         async with self.session_factory() as s:
             await PositionRepository.close_position(s, pos.db_id, price, now, reason, gross, charges)
+        ctx.realized_net_today = None
         ctx.positions.pop(pos.db_id, None)
         if not ctx.positions:
             self.guard.on_position_closed(now)
@@ -2015,8 +2116,7 @@ class TradingEngine:
             return True
         pend = ctx.pending
         async with self.session_factory() as s:
-            cancelled = await self.om.cancel(s, pend.placed)
-            info = await self.om.sync_order(s, pend.placed, now)
+            cancelled, info = await self._cancel_and_confirm(s, pend.placed, now)
             if info.status == BrokerOrderStatus.COMPLETE or (info.status == BrokerOrderStatus.PARTIALLY_FILLED and info.filled_qty > 0):
                 # A fill can race with cancellation. For partial fills cancel the remainder first.
                 if info.status == BrokerOrderStatus.PARTIALLY_FILLED:
@@ -2106,7 +2206,7 @@ class TradingEngine:
             if self.fsm.current_state != st and st in BotLifecycleFSM.VALID_TRANSITIONS.get(self.fsm.current_state, []):
                 self.fsm.transition_to(st, reason="End of day")
         try:
-            path = self.sink.flush_to_disk(now.date().isoformat())
+            path = await asyncio.to_thread(self.sink.flush_to_disk, now.date().isoformat())
             self.log("INFO", "DATA", "TICKS_ARCHIVED", f"Tick archive: {path}")
         except Exception as exc:
             self.log("ERROR", "DATA", "TICK_ARCHIVE_FAILED", str(exc))
