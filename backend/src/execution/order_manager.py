@@ -161,7 +161,7 @@ class OrderExecutionManager:
     # ------------------------------------------------------------------ exchange stop-loss
     async def place_exchange_stop_loss(self, session: AsyncSession, trading_date: str, entry_ref: int, symbol: str,
                                        quantity: int, trigger_sl_price: Decimal, exchange: str,
-                                       limit_buffer: Decimal = Decimal("1.0"),
+                                       limit_buffer: Decimal = Decimal("2.0"),
                                        tick: Decimal = Decimal("0.05")) -> Optional[PlacedOrder]:
         # Idempotency barrier: never submit a second protective order while an earlier
         # SL for this position is pending, partially filled, or has an ambiguous outcome.
@@ -180,7 +180,7 @@ class OrderExecutionManager:
                                   BrokerOrderSide.SELL, quantity, req, "SL_LIMIT", self.max_retries)
 
     async def modify_exchange_stop_loss(self, session: AsyncSession, sl_order: PlacedOrder, new_sl_price: Decimal,
-                                        limit_buffer: Decimal = Decimal("1.0"), tick: Decimal = Decimal("0.05")) -> bool:
+                                        limit_buffer: Decimal = Decimal("2.0"), tick: Decimal = Decimal("0.05")) -> bool:
         if not await self._validate_lease():
             return False
         trigger = round_to_tick(new_sl_price, tick)
@@ -200,7 +200,7 @@ class OrderExecutionManager:
     # ------------------------------------------------------------------ exit
     async def place_exit(self, session: AsyncSession, trading_date: str, entry_ref: int, symbol: str, quantity: int,
                          exchange: str, reason: str, reference_bid: Decimal,
-                         limit_buffer: Decimal = Decimal("1.0"), tick: Decimal = Decimal("0.05")) -> Optional[PlacedOrder]:
+                         limit_buffer: Decimal = Decimal("2.0"), tick: Decimal = Decimal("0.05")) -> Optional[PlacedOrder]:
         """Submit a marketable LIMIT exit; caller owns quote freshness and residual reconciliation."""
         prefix = f"{trading_date}_EXIT_{entry_ref}_"
         unresolved = await OrderRepository.find_unresolved_order(session, prefix)

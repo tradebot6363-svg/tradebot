@@ -609,8 +609,8 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
         product = "MIS"
         order_type = self.ORDER_TYPE_MAP[request.order_type]
         side = self.SIDE_MAP[request.transaction_type]
-        price_str = str(float(request.price)) if request.price is not None else "0"
-        trigger_str = str(float(request.trigger_price)) if request.trigger_price is not None else "0"
+        price_str = f"{float(request.price):.2f}" if request.price is not None else "0"
+        trigger_str = f"{float(request.trigger_price):.2f}" if request.trigger_price is not None else "0"
 
         jdata = {
             "am": "NO",
@@ -706,12 +706,12 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
             "no": order_id,
             "pc": meta.get("pc", "MIS"),
             "pf": "N",
-            "pr": str(float(price)) if price is not None else meta.get("pr", "0"),
+            "pr": f"{float(price):.2f}" if price is not None else meta.get("pr", "0"),
             "pt": pt,
             "qt": str(quantity) if quantity is not None else meta.get("qt", "1"),
             "rt": "DAY",
             "tk": meta.get("tk", ""),
-            "tp": str(float(trigger_price)) if trigger_price is not None else meta.get("tp", "0"),
+            "tp": f"{float(trigger_price):.2f}" if trigger_price is not None else meta.get("tp", "0"),
             "ts": meta["ts"],
             "tt": meta["tt"],
             "vd": "DAY",
@@ -721,6 +721,7 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
             if res.get("stat") == "Ok":
                 meta.update({"pr": jdata["pr"], "tp": jdata["tp"], "qt": jdata["qt"], "pt": jdata["pt"]})
                 return True
+            logger.warning("Kotak Neo modify_order(%s) rejected: %s", order_id, res.get("emsg") or res.get("message") or res)
             return False
         except Exception as exc:
             logger.error("Kotak Neo modify_order(%s) failed: %s", order_id, exc)
@@ -731,7 +732,10 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
             return False
         try:
             res = await self._post_jdata("/quick/order/cancel", {"on": order_id, "am": "NO"})
-            return res.get("stat") == "Ok"
+            if res.get("stat") == "Ok":
+                return True
+            logger.warning("Kotak Neo cancel_order(%s) rejected: %s", order_id, res.get("emsg") or res.get("message") or res)
+            return False
         except Exception as exc:
             logger.error("Kotak Neo cancel_order(%s) failed: %s", order_id, exc)
             return False

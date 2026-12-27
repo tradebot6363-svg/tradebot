@@ -48,7 +48,7 @@ class StrategyConfig(BaseSettings):
 
 class OrderExecutionConfig(BaseSettings):
     order_type: str = "LIMIT_BUFFER"
-    limit_buffer_points: Decimal = Decimal("0.50")
+    limit_buffer_points: Decimal = Decimal("1.50")
     max_retries: int = 3
     retry_delay_ms: int = 250
     unfilled_0920_action: str = "CANCEL"
@@ -56,8 +56,8 @@ class OrderExecutionConfig(BaseSettings):
 class RiskConfig(BaseSettings):
     max_trades_per_day: Optional[int] = Field(default=None, ge=1)
     max_lots_cap: int = 50
-    max_order_value_inr: Decimal = Decimal("200000.0")
-    max_daily_loss_inr: Decimal = Decimal("5000.0")
+    max_order_value_inr: Decimal = Decimal("1000000.0")
+    max_daily_loss_inr: Decimal = Decimal("25000.0")
     max_bid_ask_spread_points: Decimal = Decimal("2.0")
     min_market_depth_quantity: int = 100
     stop_loss_points: Decimal = Decimal("20.0")
