@@ -160,26 +160,63 @@ class PairedSelector(MultiStrikeSelector):
         return bias
 
     def refresh_display_quotes(self, quotes) -> None:
-        """Keep UI Open/LTP telemetry current (e.g. while a trade is open) without touching strategy legs."""
+        """Keep UI Open/LTP/condition flags current (e.g. while a trade is open) without touching strategy legs."""
+        bias = self.direction()
+        cand_side = (
+            InstrumentSide.CE
+            if bias == BiasDirection.BULLISH
+            else InstrumentSide.PE
+            if bias == BiasDirection.BEARISH
+            else None
+        )
         for sym, slot in self._by_symbol.items():
             q = quotes.get(sym)
-            op = self.opens.get(sym) or (q.open if q and q.open is not None else None)
+            op = self.opens.get(sym)
+            if q is not None and q.open is not None and op != q.open:
+                op = q.open
+                self.opens[sym] = op
             row = self.rows.get(sym)
             if q is not None and _positive_finite(q.ltp):
+                cond1 = False
+                cond2 = False
+                cand_above_open = None
+                crossed = None
+                if cand_side is not None and op is not None:
+                    avg = slot.average
+                    if slot.side == cand_side:
+                        cond1 = q.ltp > op
+                        cond2 = q.ltp > avg
+                        cand_above_open = cond1
+                        crossed = (avg > op) and cond1 and cond2
+                    else:
+                        cond1 = q.ltp < op
+                        cond2 = q.ltp < avg
+                if self._status.get(sym) == "WAITING OPEN" and op is not None:
+                    self._status[sym] = (
+                        "Position open" if self.guard.state.value == "POSITION_OPEN"
+                        else "Window completed" if self.guard.window_traded
+                        else "Evaluating"
+                    )
                 if row is None:
                     self.rows[sym] = dict(
                         open=float(op) if op is not None else None,
                         ltp=float(q.ltp),
                         confirmations=0,
-                        cond1_open_vs_avg=False,
-                        cond2_ltp_vs_avg=False,
+                        cond1_open_vs_avg=cond1,
+                        cond2_ltp_vs_avg=cond2,
                         quote_fresh=True,
                         observed_at=q.observed_at.isoformat() if q.observed_at else None,
+                        candidate_above_open=cand_above_open,
+                        crossed_average=crossed,
                     )
                 else:
                     row["ltp"] = float(q.ltp)
                     if op is not None:
                         row["open"] = float(op)
+                    row["cond1_open_vs_avg"] = cond1
+                    row["cond2_ltp_vs_avg"] = cond2
+                    row["candidate_above_open"] = cand_above_open
+                    row["crossed_average"] = crossed
                     row["quote_fresh"] = True
                     if q.observed_at is not None:
                         row["observed_at"] = q.observed_at.isoformat()

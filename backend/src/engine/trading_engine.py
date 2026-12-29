@@ -1305,6 +1305,11 @@ class TradingEngine:
                 now,
                 window_traded=self.guard.window_traded,
             )
+            if ctx.positions and self.selector.winner_symbol is None:
+                for pos in ctx.positions.values():
+                    if pos.symbol in self.selector._by_symbol:
+                        self.selector.winner_symbol = pos.symbol
+                        break
         ctx.open_captured = True
 
         self._advance(BotState.EVALUATING_TRIGGERS)

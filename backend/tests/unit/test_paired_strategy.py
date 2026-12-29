@@ -660,3 +660,19 @@ def test_direction_flip_after_trade_entry_does_not_clear_displayed_open_and_ltp(
     assert pe_row["open"] == 120.0 and pe_row["ltp"] == 145.0
     assert ce_row["open"] == 100.0 and ce_row["ltp"] == 80.0
     assert pe_row["is_winner"] is True
+
+    # refresh_display_quotes also populates Condition 1 / Condition 2 / Above open / Crossed after restart
+    sel2 = selector((0,), confirm_ticks=2)
+    sel2.on_spot_tick(D("25950"))  # BEARISH
+    quotes2 = {
+        "NIFTY26000CE": Quote("NIFTY26000CE", D("47.35"), open=D("70.00"), observed_at=T(0)),
+        "NIFTY26000PE": Quote("NIFTY26000PE", D("150.00"), open=D("57.00"), observed_at=T(0)),
+    }
+    sel2.refresh_display_quotes(quotes2)
+    snap2 = sel2.snapshot()
+    assert snap2["pe"][0]["cond1_open_vs_avg"] is True
+    assert snap2["pe"][0]["cond2_ltp_vs_avg"] is True
+    assert snap2["pe"][0]["candidate_above_open"] is True
+    assert snap2["pe"][0]["crossed_average"] is True
+    assert snap2["ce"][0]["cond1_open_vs_avg"] is True
+    assert snap2["ce"][0]["cond2_ltp_vs_avg"] is True
