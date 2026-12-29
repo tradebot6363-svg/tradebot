@@ -176,3 +176,36 @@ export interface PerformanceReport {
   }[];
 }
 
+export interface ProfileOverview {
+  profile: {
+    username: string;
+    broker: string;
+    trade_mode: string;
+    account_id_masked: string;
+    credentials_configured: boolean;
+    exchange: string;
+    underlying: string;
+    lots: number;
+    stop_loss_points: number;
+    target_points: number;
+    trigger_window_start: string;
+    trigger_window_end: string;
+    fsm_state: string;
+    available_margin_inr: number | null;
+    open_unrealized_pnl: number;
+    open_positions_count: number;
+    server_time_ist: string;
+  };
+  pnl: {
+    cards: {
+      today: { date: string; trades: number; gross_pnl: number; charges: number; net_pnl: number };
+      this_week: { week_key: string; week_start: string; week_end: string; trades: number; gross_pnl: number; charges: number; net_pnl: number };
+      this_month: { month_key: string; month_label: string; trades: number; gross_pnl: number; charges: number; net_pnl: number };
+      all_time: { days: number; trades: number; gross_pnl: number; charges: number; net_pnl: number; winning_days: number; losing_days: number };
+    };
+    daily: { date: string; trades: number; gross_pnl: number; charges: number; net_pnl: number }[];
+    weekly: { week_key: string; week_start: string; week_end: string; days: number; trades: number; gross_pnl: number; charges: number; net_pnl: number }[];
+    monthly: { month_key: string; month_label: string; days: number; trades: number; gross_pnl: number; charges: number; net_pnl: number }[];
+  };
+}
+

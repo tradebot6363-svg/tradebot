@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from src.storage.models import (
     SettingsVersion, DailySnapshot, MarketOpenPrice,
-    Order, Fill, Position, EventLog, KillSwitchLog, StrikePoolState, PositionExitAllocation
+    Order, Fill, Position, EventLog, KillSwitchLog, StrikePoolState, PositionExitAllocation, PnLDaily
 )
 
 class SettingsRepository:
@@ -391,11 +391,22 @@ class PositionRepository:
     async def close_position(session: AsyncSession, position_id: int, exit_price: Decimal, exit_time: datetime,
                              reason: str, gross: Decimal, charges: Decimal) -> None:
         row = (await session.execute(select(Position).where(Position.id == position_id).with_for_update())).scalar_one()
+        was_closed = row.status == "CLOSED"
         total_gross = Decimal(str(row.gross_pnl or 0)) + Decimal(str(gross))
         total_charges = Decimal(str(row.charges or 0)) + Decimal(str(charges))
+        net = total_gross - total_charges
         await session.execute(update(Position).where(Position.id == position_id).values(
             status="CLOSED", exit_price=exit_price, exit_time=exit_time, exit_reason=reason,
-            gross_pnl=total_gross, charges=total_charges, net_pnl=total_gross - total_charges))
+            gross_pnl=total_gross, charges=total_charges, net_pnl=net))
+        await session.flush()
+        if not was_closed:
+            await PnLDailyRepository.record_closed_trade(
+                session,
+                trading_date=row.trading_date,
+                gross_pnl=total_gross,
+                charges=total_charges,
+                net_pnl=net,
+            )
         await session.commit()
 
     @staticmethod
@@ -453,3 +464,92 @@ class StrikePoolRepository:
             await session.commit()
             await session.refresh(row)
         return row
+
+
+class PnLDailyRepository:
+    """Permanent daily realized P&L ledger preserved across 15-day history retention cleanups."""
+
+    @staticmethod
+    async def record_closed_trade(
+        session: AsyncSession,
+        trading_date: str,
+        gross_pnl: Decimal,
+        charges: Decimal,
+        net_pnl: Decimal,
+    ) -> PnLDaily:
+        existing = (
+            await session.execute(
+                select(PnLDaily).where(PnLDaily.trading_date == trading_date).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            existing.total_trades = int(existing.total_trades or 0) + 1
+            existing.gross_pnl = Decimal(str(existing.gross_pnl or 0)) + Decimal(str(gross_pnl))
+            existing.total_charges = Decimal(str(existing.total_charges or 0)) + Decimal(str(charges))
+            existing.net_pnl = Decimal(str(existing.net_pnl or 0)) + Decimal(str(net_pnl))
+            await session.flush()
+            return existing
+
+        # First entry for this trading_date: aggregate any already-closed rows so pre-existing
+        # positions on the same date are never dropped or double-counted.
+        agg = (
+            await session.execute(
+                select(
+                    func.count(Position.id),
+                    func.coalesce(func.sum(Position.gross_pnl), 0),
+                    func.coalesce(func.sum(Position.charges), 0),
+                    func.coalesce(func.sum(Position.net_pnl), 0),
+                ).where(Position.trading_date == trading_date, Position.status == "CLOSED")
+            )
+        ).one()
+        count, sum_gross, sum_charges, sum_net = agg
+        row = PnLDaily(
+            trading_date=trading_date,
+            total_trades=max(1, int(count or 0)),
+            gross_pnl=Decimal(str(sum_gross)) if count else Decimal(str(gross_pnl)),
+            total_charges=Decimal(str(sum_charges)) if count else Decimal(str(charges)),
+            net_pnl=Decimal(str(sum_net)) if count else Decimal(str(net_pnl)),
+        )
+        session.add(row)
+        await session.flush()
+        return row
+
+    @staticmethod
+    async def backfill_missing_dates(session: AsyncSession) -> int:
+        existing_dates = set(
+            (await session.execute(select(PnLDaily.trading_date))).scalars().all()
+        )
+        stmt = (
+            select(
+                Position.trading_date,
+                func.count(Position.id),
+                func.coalesce(func.sum(Position.gross_pnl), 0),
+                func.coalesce(func.sum(Position.charges), 0),
+                func.coalesce(func.sum(Position.net_pnl), 0),
+            )
+            .where(Position.status == "CLOSED")
+            .group_by(Position.trading_date)
+        )
+        rows = (await session.execute(stmt)).all()
+        added = 0
+        for trading_date, cnt, gross, chg, net in rows:
+            if not trading_date or trading_date in existing_dates:
+                continue
+            session.add(
+                PnLDaily(
+                    trading_date=trading_date,
+                    total_trades=int(cnt or 0),
+                    gross_pnl=Decimal(str(gross)),
+                    total_charges=Decimal(str(chg)),
+                    net_pnl=Decimal(str(net)),
+                )
+            )
+            added += 1
+        if added:
+            await session.commit()
+        return added
+
+    @staticmethod
+    async def list_all(session: AsyncSession) -> List[PnLDaily]:
+        stmt = select(PnLDaily).order_by(PnLDaily.trading_date)
+        return list((await session.execute(stmt)).scalars().all())

@@ -62,9 +62,10 @@ async def purge_old_history(
     counts["signals"] = (await session.execute(
         delete(Signal).where(Signal.trading_date < cutoff_date)
     )).rowcount or 0
-    counts["pnl_daily"] = (await session.execute(
-        delete(PnLDaily).where(PnLDaily.trading_date < cutoff_date)
-    )).rowcount or 0
+    # Snapshot closed trades into the permanent PnLDaily ledger before purging old detailed rows.
+    from src.storage.repository import PnLDailyRepository
+    await PnLDailyRepository.backfill_missing_dates(session)
+    counts["pnl_daily"] = 0
 
     old_closed_pos_ids = list((await session.execute(
         select(Position.id).where(Position.trading_date < cutoff_date, Position.status != "OPEN")
@@ -112,6 +113,7 @@ async def purge_old_history(
 async def purge_all_closed_history(
     session: AsyncSession,
     include_events: bool = True,
+    clear_pnl_ledger: bool = False,
 ) -> Dict[str, int]:
     """Delete all historical trade/order/report records when no open position or pending order exists."""
     open_pos = (await session.execute(select(Position.id).where(Position.status == "OPEN").limit(1))).scalar_one_or_none()
@@ -123,13 +125,20 @@ async def purge_all_closed_history(
     if pending_ord is not None:
         raise ActiveTradeError("Cannot delete history while an active or pending order exists")
 
+    from src.storage.repository import PnLDailyRepository
+    await PnLDailyRepository.backfill_missing_dates(session)
+
     counts: Dict[str, int] = {}
     counts["position_exit_allocations"] = (await session.execute(delete(PositionExitAllocation))).rowcount or 0
     counts["positions"] = (await session.execute(delete(Position))).rowcount or 0
     counts["fills"] = (await session.execute(delete(Fill))).rowcount or 0
     counts["orders"] = (await session.execute(delete(Order))).rowcount or 0
     counts["signals"] = (await session.execute(delete(Signal))).rowcount or 0
-    counts["pnl_daily"] = (await session.execute(delete(PnLDaily))).rowcount or 0
+    counts["pnl_daily"] = (
+        (await session.execute(delete(PnLDaily))).rowcount or 0
+        if clear_pnl_ledger
+        else 0
+    )
     counts["condition_evaluations"] = (await session.execute(delete(ConditionEvaluation))).rowcount or 0
     counts["broker_events"] = (await session.execute(delete(BrokerEvent))).rowcount or 0
     counts["market_open_prices"] = (await session.execute(delete(MarketOpenPrice))).rowcount or 0

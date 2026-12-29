@@ -13,7 +13,7 @@ import json
 import logging
 
 from src.api.auth import websocket_allowed, register_websocket, unregister_websocket, is_session_valid_durable
-from src.api.routes import monitor, settings, control, orders, reports, strikes, broker
+from src.api.routes import monitor, settings, control, orders, reports, strikes, broker, profile
 from src.api.routes import auth as auth_routes
 
 logger = logging.getLogger("TradeBot.App")
@@ -53,6 +53,7 @@ app.include_router(orders.router)
 app.include_router(reports.router)
 app.include_router(strikes.router)
 app.include_router(broker.router)
+app.include_router(profile.router)
 
 # Mount Vite React build assets if present
 FRONTEND_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"

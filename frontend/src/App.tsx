@@ -11,9 +11,10 @@ import { DecisionJournal } from './components/DecisionJournal';
 import { OrdersView } from './components/OrdersView';
 import { ParametersView } from './components/ParametersView';
 import { ReportsView } from './components/ReportsView';
+import { ProfileView } from './components/ProfileView';
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<'cockpit' | 'orders' | 'parameters' | 'reports' | 'journal'>('cockpit');
+  const [activeTab, setActiveTab] = useState<'cockpit' | 'orders' | 'parameters' | 'reports' | 'journal' | 'profile'>('cockpit');
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     window.localStorage.getItem('tradebot-theme') === 'dark' ? 'dark' : 'light'
   );
@@ -260,6 +261,18 @@ export function App() {
             <span>Decision Journal &amp; Audit</span>
           </button>
 
+          <button
+            onClick={() => setActiveTab('profile')}
+            className={`dashboard-nav-button px-3.5 py-1.5 rounded-md flex items-center gap-2 transition ${
+              activeTab === 'profile'
+                ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30 font-bold'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+            }`}
+          >
+            <UserRound className="w-4 h-4" />
+            <span>Profile &amp; P&amp;L</span>
+          </button>
+
         </div>
       </nav>
 
@@ -319,6 +332,12 @@ export function App() {
                 )}
               </div>
             </div>
+          </div>
+        )}
+
+        {activeTab === 'profile' && (
+          <div className="animate-in fade-in duration-200">
+            <ProfileView />
           </div>
         )}
       </main>
