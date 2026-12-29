@@ -553,9 +553,17 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
                 if ltp is None or ltp <= 0:
                     continue
                 ohlc = row.get("ohlc") if isinstance(row.get("ohlc"), dict) else {}
-                open_px = _to_decimal(ohlc.get("open") or row.get("open_price") or row.get("open"))
-                if open_px is not None and open_px <= 0:
-                    open_px = None
+                open_px = next(
+                    (
+                        cand for cand in (
+                            _to_decimal(ohlc.get("open")),
+                            _to_decimal(row.get("open_price")),
+                            _to_decimal(row.get("open")),
+                        )
+                        if cand is not None and cand > 0
+                    ),
+                    None,
+                )
 
                 depth = row.get("depth") if isinstance(row.get("depth"), dict) else {}
                 buys = depth.get("buy") if isinstance(depth.get("buy"), list) else []

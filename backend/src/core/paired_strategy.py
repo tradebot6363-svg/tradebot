@@ -127,7 +127,12 @@ class PairedSelector(MultiStrikeSelector):
         candidate, opposite = quotes[slot.symbol], quotes[other.symbol]
         if abs((candidate.observed_at - opposite.observed_at).total_seconds()) > limit:
             return False, "Pair quote timestamps exceed freshness skew limit"
-        candidate_open, opposite_open = self.opens[slot.symbol], self.opens[other.symbol]
+        candidate_open = self.opens[slot.symbol]
+        opposite_open = self.opens[other.symbol]
+        if (candidate.open is not None and candidate.open != candidate_open) or (
+            opposite.open is not None and opposite.open != opposite_open
+        ):
+            return False, "Official open updated"
         primary, confirmation = self.legs.get(slot.symbol), self.legs.get(other.symbol)
         if not primary or not confirmation:
             return False, "Confirmation history unavailable"
@@ -207,7 +212,11 @@ class PairedSelector(MultiStrikeSelector):
                 for symbol in symbols:
                     q = quotes[symbol]
                     if q.open is not None:
-                        self.opens.setdefault(symbol, q.open)
+                        prior_open = self.opens.get(symbol)
+                        if prior_open != q.open:
+                            self.opens[symbol] = q.open
+                            if prior_open is not None:
+                                self.legs.pop(symbol, None)
                 if any(symbol not in self.opens for symbol in symbols):
                     problem = f"Pair offset {offset}: waiting for official opens"
             if problem:

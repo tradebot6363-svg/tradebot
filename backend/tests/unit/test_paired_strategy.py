@@ -617,3 +617,31 @@ async def test_manual_window_reference_updates_engine_and_db(clean_db, monkeypat
     async with AsyncSessionLocal() as db:
         row = await db.get(TradingWindowState, h.engine._window_key())
         assert row is not None and row.reference == D("25050")
+
+
+def test_stale_initial_open_refreshes_when_broker_updates_open():
+    sel = selector((0,), confirm_ticks=2)
+    for slot in sel.slots:
+        slot.average = D("71.10")
+
+    # Tick 0: broker initially sends stale open=57 for PE and PE qualifies (72 > 57 & > 71.10)
+    assert poll(sel, 0, 25950, 47, 72, opens=(70, 57)) is None
+    assert sel.opens["NIFTY26000PE"] == D("57")
+    assert sel.legs["NIFTY26000PE"].count == 1
+
+    # Tick 1: broker rolls over official open to 105 (> avg 71.10); must refresh open and reset legs
+    assert poll(sel, 1, 25950, 46, 73, opens=(70, 105)) is None
+    assert sel.opens["NIFTY26000PE"] == D("105")
+    assert sel.rows["NIFTY26000PE"]["open"] == 105.0
+    assert sel.legs["NIFTY26000PE"].count == 0
+    assert sel._status["NIFTY26000PE"] == "Skipped: candidate average <= open"
+
+    # Also validate_claim rejects if broker open changes between signal evaluation and dispatch
+    sel2 = selector((0,), confirm_ticks=1)
+    sig = poll(sel2, 2, 26020, 145, 90, opens=(120, 110))
+    assert sig is not None
+    spot = Quote("spot", D("26020"), observed_at=T(2))
+    ce = Quote("NIFTY26000CE", D("145"), open=D("150"), observed_at=T(2))
+    pe = Quote("NIFTY26000PE", D("90"), open=D("110"), observed_at=T(2))
+    ok, reason = sel2.validate_claim(sig, spot, {ce.symbol: ce, pe.symbol: pe}, T(2), 3)
+    assert not ok and "open updated" in reason.lower()

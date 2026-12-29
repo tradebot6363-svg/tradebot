@@ -701,9 +701,12 @@ class TradingEngine:
         if t < open_t and not ctx.positions:
             self._message = f"Waiting for market open {sched.market_open_time}"
             return
+        market_open_at = datetime.combine(now.date(), open_t, tzinfo=IST)
         if open_t <= t < window_end_t and ctx.spot and ctx.spot_open is None:
             spot_quote = quotes.get(ctx.spot.tradingsymbol)
-            if spot_quote and spot_quote.open and spot_quote.open > 0:
+            if spot_quote and spot_quote.open and spot_quote.open > 0 and (
+                spot_quote.observed_at is None or spot_quote.observed_at >= market_open_at
+            ):
                 async with self.session_factory() as sess:
                     await MarketOpenRepository.save(sess, now.date().isoformat(), now, spot_quote.open,
                                                     "PENDING", f"Official session open {spot_quote.open}")
@@ -1105,7 +1108,8 @@ class TradingEngine:
                     raise
             # No await between subscription success and publishing the new selector.
             if isinstance(replacement, PairedSelector):
-                replacement.epoch_start = self.clock.now()
+                market_open_at = datetime.combine(ctx.date, _t(self.settings.schedule.market_open_time), tzinfo=IST)
+                replacement.epoch_start = max(self.clock.now(), market_open_at)
             self.selector = replacement
             ctx.slot_insts = new_instruments
             ctx.opened = set()
