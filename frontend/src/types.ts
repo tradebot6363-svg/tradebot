@@ -179,6 +179,8 @@ export interface PerformanceReport {
 export interface ProfileOverview {
   profile: {
     username: string;
+    client_name: string | null;
+    mobile_masked: string;
     broker: string;
     trade_mode: string;
     account_id_masked: string;

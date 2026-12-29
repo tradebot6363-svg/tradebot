@@ -31,6 +31,17 @@ def _mask_identifier(value: str) -> str:
     return f"{cleaned[:2]}{'*' * max(2, len(cleaned) - 4)}{cleaned[-2:]}"
 
 
+def _mask_phone(value: str) -> str:
+    cleaned = (value or "").strip().replace(" ", "")
+    if not cleaned:
+        return "Not configured"
+    digits = "".join(ch for ch in cleaned if ch.isdigit())
+    if len(digits) < 6:
+        return "*" * len(cleaned)
+    prefix = "+91" if cleaned.startswith("+91") or len(digits) == 10 else ""
+    return f"{prefix}{'*' * max(4, len(digits[-10:]) - 4)}{digits[-4:]}"
+
+
 def _active_account_id() -> str:
     broker = global_settings.BROKER_TYPE.upper()
     if broker == "KOTAKNEO":
@@ -40,6 +51,25 @@ def _active_account_id() -> str:
     if broker == "KITE":
         return global_settings.KITE_USER_ID
     return ""
+
+
+def _active_mobile_number() -> str:
+    if global_settings.BROKER_TYPE.upper() == "KOTAKNEO":
+        return global_settings.KOTAKNEO_MOBILE_NUMBER
+    return ""
+
+
+def _broker_client_name() -> Optional[str]:
+    engine = get_engine()
+    if engine is None:
+        return None
+    broker = getattr(engine, "broker", None)
+    for candidate in (broker, getattr(broker, "data_source", None) if broker is not None else None):
+        sess = getattr(candidate, "_session", None) if candidate is not None else None
+        name = getattr(sess, "greeting_name", None)
+        if name and str(name).strip():
+            return str(name).strip()
+    return None
 
 
 def _credentials_configured() -> bool:
@@ -224,6 +254,8 @@ async def get_profile_overview(request: Request):
     return {
         "profile": {
             "username": session_user or global_settings.ADMIN_USERNAME,
+            "client_name": _broker_client_name(),
+            "mobile_masked": _mask_phone(_active_mobile_number()),
             "broker": global_settings.BROKER_TYPE.upper(),
             "trade_mode": global_settings.TRADE_MODE,
             "account_id_masked": _mask_identifier(_active_account_id()),

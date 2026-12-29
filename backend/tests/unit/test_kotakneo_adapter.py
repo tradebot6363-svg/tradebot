@@ -42,7 +42,7 @@ def test_kotakneo_totp_and_two_step_auth(monkeypatch):
             assert body["mpin"] == "123456"
             return httpx.Response(
                 200,
-                json={"data": {"token": "trade_tok", "sid": "trade_sid", "baseUrl": "https://gw-napi.kotaksecurities.com/"}},
+                json={"data": {"token": "trade_tok", "sid": "trade_sid", "greetingName": "KAVIN KUMAR", "baseUrl": "https://gw-napi.kotaksecurities.com/"}},
             )
         raise AssertionError(f"Unexpected URL {request.url}")
 
@@ -63,6 +63,7 @@ def test_kotakneo_totp_and_two_step_auth(monkeypatch):
     assert sess.session_token == "trade_tok"
     assert sess.session_sid == "trade_sid"
     assert sess.base_url == "https://gw-napi.kotaksecurities.com"
+    assert sess.greeting_name == "KAVIN KUMAR"
     assert len(calls) == 2
 
 

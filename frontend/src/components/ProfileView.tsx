@@ -91,7 +91,7 @@ export const ProfileView: React.FC = () => {
             </div>
             <div>
               <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                {profile.username}
+                {profile.client_name || profile.username}
                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                   profile.trade_mode === 'LIVE'
                     ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
@@ -101,8 +101,10 @@ export const ProfileView: React.FC = () => {
                 </span>
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Broker: <span className="text-slate-200 font-semibold">{profile.broker}</span> · Account ID:{' '}
-                <span className="mono text-slate-200">{profile.account_id_masked}</span>
+                Broker: <span className="text-slate-200 font-semibold">{profile.broker}</span>
+                {' · '}UCC: <span className="mono text-slate-200">{profile.account_id_masked}</span>
+                {' · '}Mobile: <span className="mono text-slate-200">{profile.mobile_masked}</span>
+                {' · '}Dashboard User: <span className="text-slate-200">{profile.username}</span>
               </p>
             </div>
           </div>

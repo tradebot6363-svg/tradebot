@@ -106,21 +106,35 @@ async def test_profile_overview_route_masks_account_id_and_returns_periods(tmp_p
         ))
         await s.commit()
 
+    from types import SimpleNamespace
+    from src.brokers.kotakneo.auth import KotakNeoSession
+
+    fake_engine = SimpleNamespace(
+        broker=SimpleNamespace(
+            data_source=SimpleNamespace(
+                _session=KotakNeoSession("t", "s", "https://neo.example.com", "k", "SECRETUCC99", greeting_name="KAVIN KUMAR")
+            )
+        )
+    )
     monkeypatch.setattr(profile_routes, "AsyncSessionLocal", Session)
-    monkeypatch.setattr(profile_routes, "get_engine", lambda: None)
+    monkeypatch.setattr(profile_routes, "get_engine", lambda: fake_engine)
     orig_ucc, orig_mpin = global_settings.KOTAKNEO_UCC, global_settings.KOTAKNEO_MPIN
-    orig_broker = global_settings.BROKER_TYPE
+    orig_broker, orig_mobile = global_settings.BROKER_TYPE, global_settings.KOTAKNEO_MOBILE_NUMBER
     global_settings.BROKER_TYPE = "KOTAKNEO"
     global_settings.KOTAKNEO_UCC = "SECRETUCC99"
     global_settings.KOTAKNEO_MPIN = "999999"
+    global_settings.KOTAKNEO_MOBILE_NUMBER = "+919876543210"
 
     try:
         scope = {"type": "http", "session": {"username": "trader_one"}}
         req = Request(scope)
         res = await profile_routes.get_profile_overview(req)
         assert res["profile"]["username"] == "trader_one"
+        assert res["profile"]["client_name"] == "KAVIN KUMAR"
+        assert res["profile"]["mobile_masked"] == "+91******3210"
         assert res["profile"]["broker"] == "KOTAKNEO"
         assert "SECRETUCC99" not in str(res)
+        assert "9876543210" not in str(res)
         assert "999999" not in str(res)
         assert res["profile"]["account_id_masked"].endswith("99")
         assert res["pnl"]["daily"][0]["net_pnl"] == 920.0
@@ -128,4 +142,5 @@ async def test_profile_overview_route_masks_account_id_and_returns_periods(tmp_p
         global_settings.BROKER_TYPE = orig_broker
         global_settings.KOTAKNEO_UCC = orig_ucc
         global_settings.KOTAKNEO_MPIN = orig_mpin
+        global_settings.KOTAKNEO_MOBILE_NUMBER = orig_mobile
         await engine.dispose()

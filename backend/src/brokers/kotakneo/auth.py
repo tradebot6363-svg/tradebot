@@ -23,6 +23,7 @@ class KotakNeoSession:
     base_url: str
     api_key: str
     ucc: str
+    greeting_name: Optional[str] = None
 
 
 def _normalize_mobile(mobile_number: str) -> str:
@@ -135,6 +136,7 @@ class KotakNeoAuthenticator:
             session_token = step2_data.get("token")
             session_sid = step2_data.get("sid") or view_sid
             base_url = str(step2_data.get("baseUrl") or self.login_base_url).rstrip("/")
+            greeting_name = str(step2_data.get("greetingName") or "").strip() or None
             if not session_token or not session_sid or step2_json.get("stat") == "Not_Ok":
                 msg = step2_json.get("emsg") or step2_json.get("message") or "Missing session token"
                 raise RuntimeError(f"Kotak Neo tradeApiValidate failed: {msg}")
@@ -146,6 +148,7 @@ class KotakNeoAuthenticator:
                 base_url=base_url,
                 api_key=self.api_key,
                 ucc=self.ucc,
+                greeting_name=greeting_name,
             )
         finally:
             if own_client:
