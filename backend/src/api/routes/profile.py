@@ -6,9 +6,11 @@ Preserved across 15-day history retention cleanups and manual closed-history del
 import asyncio
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
+from pydantic import BaseModel
 
 from config.settings import global_settings
 from src.api.auth import verify_token_durable as verify_token
@@ -16,10 +18,16 @@ from src.api.routes.monitor import state_cache
 from src.api.routes.settings import current_settings
 from src.core.clock import IST
 from src.engine.registry import get_engine
+from src.storage.pdf_report import generate_pnl_statement_pdf
 from src.storage.repository import PnLDailyRepository
+from src.storage.retention import ActiveTradeError, DEFAULT_RETENTION_DAYS, purge_all_closed_history, purge_old_history
 from src.storage.session import AsyncSessionLocal
 
 router = APIRouter(prefix="/api/profile", tags=["Profile"], dependencies=[Depends(verify_token)])
+
+
+class DeletePnlRequest(BaseModel):
+    mode: Literal["older_than_15_days", "all"] = "older_than_15_days"
 
 
 def _mask_identifier(value: str) -> str:
@@ -275,3 +283,35 @@ async def get_profile_overview(request: Request):
         },
         "pnl": pnl,
     }
+
+
+@router.get("/pnl/export-pdf")
+async def export_pnl_pdf(request: Request):
+    overview = await get_profile_overview(request)
+    now = datetime.now(IST)
+    pdf_bytes = await asyncio.to_thread(
+        generate_pnl_statement_pdf, overview["profile"], overview["pnl"], now
+    )
+    filename = f"tradebot_pnl_statement_{now.strftime('%Y-%m-%d_%H%M%S')}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@router.post("/pnl/delete")
+async def delete_pnl_ledger(payload: DeletePnlRequest):
+    now = datetime.now(IST)
+    async with AsyncSessionLocal() as s:
+        if payload.mode == "older_than_15_days":
+            cutoff_date = (now.date() - timedelta(days=DEFAULT_RETENTION_DAYS)).isoformat()
+            deleted = await purge_old_history(s, retain_days=DEFAULT_RETENTION_DAYS, now=now)
+            deleted["pnl_daily"] = await PnLDailyRepository.delete_older_than(s, cutoff_date)
+        else:
+            try:
+                deleted = await purge_all_closed_history(s, include_events=True, clear_pnl_ledger=True)
+            except ActiveTradeError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+            state_cache["event_journal"] = []
+    return {"status": "SUCCESS", "mode": payload.mode, "deleted": deleted}

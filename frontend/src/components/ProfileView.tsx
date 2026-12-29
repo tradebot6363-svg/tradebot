@@ -1,6 +1,6 @@
 import { apiFetch } from '../lib/api';
 import React, { useEffect, useState } from 'react';
-import { Calendar, CheckCircle2, RefreshCw, ShieldCheck, TrendingUp, UserRound, Wallet } from 'lucide-react';
+import { Calendar, CheckCircle2, FileText, RefreshCw, ShieldCheck, Trash2, TrendingUp, UserRound, Wallet } from 'lucide-react';
 import type { ProfileOverview } from '../types';
 
 type PeriodTab = 'daily' | 'weekly' | 'monthly';
@@ -25,6 +25,8 @@ export const ProfileView: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const load = async (activeCheck = () => true) => {
     setRefreshing(true);
@@ -42,6 +44,60 @@ export const ProfileView: React.FC = () => {
         setLoading(false);
         setRefreshing(false);
       }
+    }
+  };
+
+  const handlePnlAction = async (kind: 'pdf' | 'pdf_delete' | 'delete_15d' | 'delete_all') => {
+    if (kind === 'pdf_delete' && !window.confirm('Download P&L PDF backup and delete all saved P&L & closed trade history from database?')) return;
+    if (kind === 'delete_15d' && !window.confirm('Delete P&L ledger and closed trade history older than 15 days?')) return;
+    if (kind === 'delete_all' && !window.confirm('Delete ALL saved P&L ledger and closed trade history from database? (Active/open positions are protected.)')) return;
+    setBusyAction(kind);
+    setActionMsg(null);
+    try {
+      if (kind === 'pdf' || kind === 'pdf_delete') {
+        const res = await apiFetch('/api/profile/pnl/export-pdf');
+        if (!res.ok) {
+          setActionMsg({ kind: 'err', text: `PDF backup failed (${res.status})` });
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `tradebot_pnl_statement_${new Date().toISOString().slice(0, 10)}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
+      if (kind !== 'pdf') {
+        const mode = kind === 'delete_15d' ? 'older_than_15_days' : 'all';
+        const res = await apiFetch('/api/profile/pnl/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode }),
+        });
+        const respData = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setActionMsg({ kind: 'err', text: respData.detail || `Delete failed (${res.status})` });
+          return;
+        }
+        await load();
+        setActionMsg({
+          kind: 'ok',
+          text: kind === 'pdf_delete'
+            ? 'P&L PDF backup downloaded and database history cleared.'
+            : mode === 'older_than_15_days'
+              ? 'Removed P&L & trade history older than 15 days.'
+              : 'All saved P&L & closed trade history cleared from database.',
+        });
+      } else {
+        setActionMsg({ kind: 'ok', text: 'P&L PDF backup downloaded.' });
+      }
+    } catch (e) {
+      setActionMsg({ kind: 'err', text: e instanceof Error ? e.message : 'Action failed' });
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -223,26 +279,66 @@ export const ProfileView: React.FC = () => {
             </h3>
             <p className="text-xs text-slate-400 mt-1 flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              Permanent P&amp;L ledger — automatically preserved even after the 15-day log/order cleanup or manual log clear.
+              Preserved across 15-day log cleanups. Export a PDF backup or delete old P&amp;L records anytime to free DB space.
             </p>
+            {actionMsg && (
+              <p className={`text-xs mt-1.5 font-medium ${actionMsg.kind === 'ok' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                {actionMsg.text}
+              </p>
+            )}
           </div>
 
-          <div className="inline-flex rounded-lg bg-slate-950/80 border border-slate-800 p-1 text-xs font-semibold">
-            {(['daily', 'weekly', 'monthly'] as PeriodTab[]).map((tab) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setPeriod(tab)}
-                className={`px-3.5 py-1.5 rounded-md capitalize transition cursor-pointer flex items-center gap-1.5 ${
-                  period === tab
-                    ? 'bg-blue-600 text-white shadow-sm'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <Calendar className="w-3.5 h-3.5" />
-                {tab}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => handlePnlAction('pdf')}
+              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" /> Backup PDF
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => handlePnlAction('pdf_delete')}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" /> PDF &amp; Delete
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => handlePnlAction('delete_15d')}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-bold text-xs flex items-center gap-1.5 transition border border-slate-700 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Delete &gt;15d
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => handlePnlAction('delete_all')}
+              className="px-3 py-1.5 rounded-lg bg-rose-600/90 hover:bg-rose-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Delete All
+            </button>
+
+            <div className="inline-flex rounded-lg bg-slate-950/80 border border-slate-800 p-1 text-xs font-semibold">
+              {(['daily', 'weekly', 'monthly'] as PeriodTab[]).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setPeriod(tab)}
+                  className={`px-3 py-1 rounded-md capitalize transition cursor-pointer flex items-center gap-1.5 ${
+                    period === tab
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Calendar className="w-3.5 h-3.5" />
+                  {tab}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 

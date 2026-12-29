@@ -553,3 +553,17 @@ class PnLDailyRepository:
     async def list_all(session: AsyncSession) -> List[PnLDaily]:
         stmt = select(PnLDaily).order_by(PnLDaily.trading_date)
         return list((await session.execute(stmt)).scalars().all())
+
+    @staticmethod
+    async def delete_older_than(session: AsyncSession, cutoff_date: str) -> int:
+        from sqlalchemy import delete
+        res = await session.execute(delete(PnLDaily).where(PnLDaily.trading_date < cutoff_date))
+        await session.commit()
+        return res.rowcount or 0
+
+    @staticmethod
+    async def delete_all(session: AsyncSession) -> int:
+        from sqlalchemy import delete
+        res = await session.execute(delete(PnLDaily))
+        await session.commit()
+        return res.rowcount or 0

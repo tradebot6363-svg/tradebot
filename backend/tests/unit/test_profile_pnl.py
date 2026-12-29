@@ -138,6 +138,29 @@ async def test_profile_overview_route_masks_account_id_and_returns_periods(tmp_p
         assert "999999" not in str(res)
         assert res["profile"]["account_id_masked"].endswith("99")
         assert res["pnl"]["daily"][0]["net_pnl"] == 920.0
+
+        # PDF backup generation contains valid PDF header/footer
+        pdf_resp = await profile_routes.export_pnl_pdf(req)
+        assert pdf_resp.media_type == "application/pdf"
+        assert pdf_resp.body.startswith(b"%PDF-1.4")
+        assert pdf_resp.body.rstrip().endswith(b"%%EOF")
+
+        # Delete older than 15 days keeps today's PnLDaily, while Delete All clears it
+        async with Session() as s:
+            s.add(PnLDaily(
+                trading_date="2026-11-01", total_trades=1,
+                gross_pnl=Decimal("500.00"), total_charges=Decimal("40.00"), net_pnl=Decimal("460.00"),
+            ))
+            await s.commit()
+        del_15 = await profile_routes.delete_pnl_ledger(profile_routes.DeletePnlRequest(mode="older_than_15_days"))
+        assert del_15["deleted"]["pnl_daily"] == 1
+        async with Session() as s:
+            assert len(await PnLDailyRepository.list_all(s)) == 1
+
+        del_all = await profile_routes.delete_pnl_ledger(profile_routes.DeletePnlRequest(mode="all"))
+        assert del_all["deleted"]["pnl_daily"] == 1
+        async with Session() as s:
+            assert await PnLDailyRepository.list_all(s) == []
     finally:
         global_settings.BROKER_TYPE = orig_broker
         global_settings.KOTAKNEO_UCC = orig_ucc
