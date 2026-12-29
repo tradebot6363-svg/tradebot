@@ -645,3 +645,18 @@ def test_stale_initial_open_refreshes_when_broker_updates_open():
     pe = Quote("NIFTY26000PE", D("90"), open=D("110"), observed_at=T(2))
     ok, reason = sel2.validate_claim(sig, spot, {ce.symbol: ce, pe.symbol: pe}, T(2), 3)
     assert not ok and "open updated" in reason.lower()
+
+
+def test_direction_flip_after_trade_entry_does_not_clear_displayed_open_and_ltp():
+    sel = selector((0,), confirm_ticks=1)
+    sig = poll(sel, 0, 25950, 80, 145, opens=(100, 120))
+    assert sig is not None and sig.symbol == "NIFTY26000PE"
+
+    # Simulate spot reversing across window reference while the PE position is open
+    sel.on_spot_tick(D("26010"))
+    snap = sel.snapshot()
+    pe_row = snap["pe"][0]
+    ce_row = snap["ce"][0]
+    assert pe_row["open"] == 120.0 and pe_row["ltp"] == 145.0
+    assert ce_row["open"] == 100.0 and ce_row["ltp"] == 80.0
+    assert pe_row["is_winner"] is True

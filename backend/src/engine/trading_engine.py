@@ -727,6 +727,8 @@ class TradingEngine:
         if (self.selector and ctx.spot and ctx.spot.tradingsymbol in quotes
                 and self.arbiter.is_within_window(now.strftime("%H:%M:%S"))):
             await self._observe_spot(quotes[ctx.spot.tradingsymbol])
+        if isinstance(self.selector, PairedSelector) and quotes and (ctx.positions or ctx.pending or self.guard.window_traded):
+            self.selector.refresh_display_quotes(quotes)
         if self.fsm.current_state == BotState.EVALUATING_TRIGGERS and self.selector and not self.paused and not ctx.pending and not ctx.positions and not ctx.untracked_position and not self._health_entry_lock and not self._manual_entry_lock:
             if self.guard.window_traded or self.arbiter.is_sealed:
                 self.arbiter.seal_window()

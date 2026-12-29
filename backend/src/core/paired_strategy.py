@@ -152,9 +152,39 @@ class PairedSelector(MultiStrikeSelector):
         bias = self.direction()
         if bias != self._last_bias:
             self.legs.clear()
-            self.rows.clear()
+            if self.winner_symbol is None:
+                for row in self.rows.values():
+                    row.update(confirmations=0, dual_confirmations=0, dual_confirmed=False,
+                               cond1_open_vs_avg=False, cond2_ltp_vs_avg=False)
             self._last_bias = bias
         return bias
+
+    def refresh_display_quotes(self, quotes) -> None:
+        """Keep UI Open/LTP telemetry current (e.g. while a trade is open) without touching strategy legs."""
+        for sym, slot in self._by_symbol.items():
+            q = quotes.get(sym)
+            op = self.opens.get(sym) or (q.open if q and q.open is not None else None)
+            row = self.rows.get(sym)
+            if q is not None and _positive_finite(q.ltp):
+                if row is None:
+                    self.rows[sym] = dict(
+                        open=float(op) if op is not None else None,
+                        ltp=float(q.ltp),
+                        confirmations=0,
+                        cond1_open_vs_avg=False,
+                        cond2_ltp_vs_avg=False,
+                        quote_fresh=True,
+                        observed_at=q.observed_at.isoformat() if q.observed_at else None,
+                    )
+                else:
+                    row["ltp"] = float(q.ltp)
+                    if op is not None:
+                        row["open"] = float(op)
+                    row["quote_fresh"] = True
+                    if q.observed_at is not None:
+                        row["observed_at"] = q.observed_at.isoformat()
+            elif row is not None:
+                row["quote_fresh"] = False
 
     def evaluate_batch(self, spot, quotes, now, timeout):
         def fresh(q, limit):
@@ -166,14 +196,18 @@ class PairedSelector(MultiStrikeSelector):
         age_limit = min(timeout, float(self.config.opposite_confirmation_max_age_seconds))
         if not fresh(spot, timeout):
             self.legs.clear()
-            self.rows.clear()
+            for row in self.rows.values():
+                row.update(confirmations=0, dual_confirmations=0, dual_confirmed=False, quote_fresh=False)
             self._status.update(dict.fromkeys(self._by_symbol, "Waiting for fresh spot quote"))
             self.decision_reason = "Waiting for fresh spot quote"
             return
         bias = self.on_spot_tick(spot.ltp)
         if bias == BiasDirection.NEUTRAL:
             self.legs.clear()
-            self.rows.clear()
+            self.refresh_display_quotes(quotes)
+            for row in self.rows.values():
+                row.update(confirmations=0, dual_confirmations=0, dual_confirmed=False,
+                           cond1_open_vs_avg=False, cond2_ltp_vs_avg=False)
             self._status.update(dict.fromkeys(self._by_symbol, "Waiting for direction"))
             self.decision_reason = "Waiting for direction"
             return
@@ -228,7 +262,9 @@ class PairedSelector(MultiStrikeSelector):
                         if leg is not None:
                             leg.count = 0
                             leg.timestamp = None
-                    self.rows.pop(symbol, None)
+                    row = self.rows.get(symbol)
+                    if row is not None:
+                        row.update(confirmations=0, dual_confirmations=0, dual_confirmed=False, quote_fresh=False)
                     self._status[symbol] = problem
                 decisions.append(problem)
                 continue
