@@ -15,6 +15,7 @@ from datetime import datetime
 from decimal import Decimal
 import json
 import logging
+import re
 import struct
 import threading
 import time
@@ -84,6 +85,10 @@ def _scale_price(raw_value: int, divider: int) -> Optional[Decimal]:
         return None
     scale = divider if divider and divider > 0 else DEFAULT_DIVIDER
     return Decimal(str(raw_value)) / Decimal(str(scale))
+
+
+def _compact_index_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
 def _decode_c_str(raw: bytes) -> str:
@@ -307,6 +312,7 @@ class KotakNeoMarketStream:
         self._thread: Optional[threading.Thread] = None
         self._started = threading.Event()
         self._stopped = threading.Event()
+        self._tick_event = threading.Event()
         self._connected_once = False
         self._session_authed = False
         # (segment, identifier, intent) where intent in {"scrips", "index"}
@@ -431,21 +437,33 @@ class KotakNeoMarketStream:
                 self._last_error = None
                 self._connected_once = True
                 self._session_authed = True
+                try:
+                    self._send_subscriptions(wsapp)
+                except Exception as exc:
+                    self._last_error = f"Initial subscribe failed: {type(exc).__name__}"
+                    logger.error("Kotak Neo SFeed initial subscription failed: %s", exc)
                 self._started.set()
-            try:
-                self._send_subscriptions(wsapp)
-            except Exception as exc:
-                self._last_error = f"Initial subscribe failed: {type(exc).__name__}"
-                logger.error("Kotak Neo SFeed initial subscription failed: %s", exc)
             return
 
         if code == MSG_SUBSCRIBE_ACK:
             mapping = data.get("trading_symbols")
             if isinstance(mapping, dict):
+                updated = False
                 with self._lock:
                     for key, symbol in mapping.items():
                         if isinstance(key, str) and isinstance(symbol, str):
                             self._trading_symbols[key] = symbol
+                            if "|" in key:
+                                seg, tok = key.split("|", 1)
+                                existing = self._ticks.get((seg.lower(), tok))
+                                if existing is not None and existing.is_index:
+                                    self._ticks[(seg.lower(), f"idx:{symbol.strip().lower()}")] = existing
+                                    compact = _compact_index_key(symbol)
+                                    if compact:
+                                        self._ticks[(seg.lower(), f"idx_compact:{compact}")] = existing
+                                    updated = True
+                if updated:
+                    self._tick_event.set()
 
     def _handle_binary_frame(self, frame: bytes) -> None:
         with self._lock:
@@ -480,10 +498,17 @@ class KotakNeoMarketStream:
             if tick.is_index:
                 if tick.name:
                     self._ticks[(tick.segment, f"idx:{tick.name.strip().lower()}")] = tick
+                    compact = _compact_index_key(tick.name)
+                    if compact:
+                        self._ticks[(tick.segment, f"idx_compact:{compact}")] = tick
                 alias = self._trading_symbols.get(f"{tick.segment}|{tick.token}")
                 if alias:
                     self._ticks[(tick.segment, f"idx:{alias.strip().lower()}")] = tick
+                    compact_alias = _compact_index_key(alias)
+                    if compact_alias:
+                        self._ticks[(tick.segment, f"idx_compact:{compact_alias}")] = tick
             self._last_message_at = tick.received_at
+            self._tick_event.set()
         if self.on_tick:
             try:
                 self.on_tick(tick)
@@ -528,23 +553,24 @@ class KotakNeoMarketStream:
         for frame in self._build_control_frames(items, "subscribe", include_snapshot=True):
             wsapp.send(frame)
 
-    def subscribe_items(self, items: Iterable[Tuple[str, str, str]]) -> None:
-        """Add subscriptions cleanly; keep state unchanged if live socket send fails."""
+    def subscribe_items(self, items: Iterable[Tuple[str, str, str]]) -> int:
+        """Add subscriptions cleanly; returns count of newly added items. Preserves prior state if send fails."""
         requested = {(str(seg).lower(), str(ident), intent) for seg, ident, intent in items}
         if not requested:
-            return
+            return 0
         with self._lock:
             new = requested - self._subscribed
             if not new:
-                return
+                return 0
             ws, ready = self._ws, self._started.is_set()
             if not ready or ws is None:
                 self._subscribed.update(new)
-                return
+                return len(new)
             frames = self._build_control_frames(new, "subscribe", include_snapshot=True)
             for frame in frames:
                 ws.send(frame)
             self._subscribed.update(new)
+            return len(new)
 
     def reconcile(self, desired: Iterable[Tuple[str, str, str]]) -> None:
         """Make active subscriptions match desired set; preserve prior state on send failure."""
@@ -570,10 +596,67 @@ class KotakNeoMarketStream:
         self._ticks.pop((segment, identifier), None)
         if intent == "index":
             self._ticks.pop((segment, f"idx:{identifier.strip().lower()}"), None)
+            compact = _compact_index_key(identifier)
+            if compact:
+                self._ticks.pop((segment, f"idx_compact:{compact}"), None)
 
     def desired_subscriptions(self) -> list[Tuple[str, str, str]]:
         with self._lock:
             return sorted(self._subscribed)
+
+    def _lookup_tick_locked(self, segment: str, identifier: str, is_index: bool) -> Optional[KotakStreamTick]:
+        seg = str(segment).lower()
+        if is_index:
+            tick = self._ticks.get((seg, f"idx:{identifier.strip().lower()}"))
+            if tick is not None:
+                return tick
+            compact = _compact_index_key(identifier)
+            if compact:
+                tick = self._ticks.get((seg, f"idx_compact:{compact}"))
+                if tick is not None:
+                    return tick
+        return self._ticks.get((seg, str(identifier)))
+
+    def has_any_cached(self, items: Iterable[Tuple[str, str, str]]) -> bool:
+        with self._lock:
+            return any(
+                self._lookup_tick_locked(seg, ident, is_index=(intent == "index")) is not None
+                for seg, ident, intent in items
+            )
+
+    def wait_for_items(
+        self,
+        items: Iterable[Tuple[str, str, str]],
+        max_age_seconds: float,
+        timeout: float = 1.5,
+    ) -> None:
+        """Briefly wait for newly subscribed ticks on an active stream."""
+        targets = [(str(seg).lower(), str(ident), intent == "index") for seg, ident, intent in items]
+        if not targets or timeout <= 0:
+            return
+        deadline = time.monotonic() + timeout
+        while self._started.is_set() and not self._stopped.is_set():
+            with self._lock:
+                all_ready = all(
+                    (tick := self._lookup_tick_locked(seg, ident, is_idx)) is not None
+                    and (time.time() - tick.received_at <= max_age_seconds)
+                    for seg, ident, is_idx in targets
+                )
+            if all_ready:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._tick_event.clear()
+            with self._lock:
+                all_ready = all(
+                    (tick := self._lookup_tick_locked(seg, ident, is_idx)) is not None
+                    and (time.time() - tick.received_at <= max_age_seconds)
+                    for seg, ident, is_idx in targets
+                )
+            if all_ready:
+                return
+            self._tick_event.wait(min(0.2, remaining))
 
     def snapshot(
         self,
@@ -582,15 +665,8 @@ class KotakNeoMarketStream:
         max_age_seconds: float = 10.0,
         is_index: bool = False,
     ) -> Optional[KotakStreamTick]:
-        seg = str(segment).lower()
         with self._lock:
-            tick = (
-                self._ticks.get((seg, f"idx:{identifier.strip().lower()}"))
-                if is_index
-                else None
-            )
-            if tick is None:
-                tick = self._ticks.get((seg, str(identifier)))
+            tick = self._lookup_tick_locked(segment, identifier, is_index=is_index)
         if tick is None or time.time() - tick.received_at > max_age_seconds:
             return None
         return tick

@@ -260,6 +260,63 @@ def test_disconnect_after_connect_does_not_block_get_quotes():
     assert called["wait"] == 0
 
 
+def test_wait_for_items_wakes_on_first_tick_and_compact_index_match():
+    import threading
+
+    stream = KotakNeoMarketStream("tok", "sid", "UCC1")
+    stream._dividers = {1: 100}
+    stream._started.set()
+
+    def push_soon():
+        threading.Event().wait(0.05)
+        stream._handle_binary_frame(_index_packet(token=26000, name=b"NIFTY50"))
+
+    threading.Thread(target=push_soon, daemon=True).start()
+    stream.wait_for_items([("nse_cm", "Nifty 50", "index")], 10.0, timeout=1.5)
+    tick = stream.snapshot("nse_cm", "Nifty 50", 10.0, is_index=True)
+    assert tick is not None
+    assert tick.ltp == Decimal("25173.4")
+
+
+async def test_load_journal_from_db_hydrates_startup_logs(tmp_path):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from src.api.routes import monitor
+    from src.core.clock import IST
+    from src.storage.models import Base, EventLog
+    from src.storage.repository import EventLogger
+
+    db_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'journal.db'}")
+    async with db_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    Session = async_sessionmaker(db_engine, expire_on_commit=False)
+
+    orig_journal = list(monitor.state_cache["event_journal"])
+    try:
+        async with Session() as s:
+            s.add(EventLog(
+                timestamp=datetime(2027, 1, 1, 3, 45, 6),  # naive UTC -> 09:15:06 IST
+                level="INFO", category="EXECUTION", event_name="ORDER_FILLED", details="entry fill",
+            ))
+            await s.commit()
+            await EventLogger.log_event(
+                s, "INFO", "EXECUTION", "STOP_LOSS_HIT", "sl exit",
+                timestamp=datetime(2027, 1, 1, 9, 15, 28, tzinfo=IST),
+            )
+
+        monitor.state_cache["event_journal"] = []
+        count = await monitor.load_journal_from_db(session_factory=Session, limit=200)
+        assert count == 2
+        assert [e["event_name"] for e in monitor.state_cache["event_journal"]] == [
+            "STOP_LOSS_HIT",
+            "ORDER_FILLED",
+        ]
+        assert monitor.state_cache["event_journal"][0]["timestamp"] == "2027-01-01 09:15:28"
+        assert monitor.state_cache["event_journal"][1]["timestamp"] == "2027-01-01 09:15:06"
+    finally:
+        monitor.state_cache["event_journal"] = orig_journal
+        await db_engine.dispose()
+
+
 def test_dynamic_url_resolution_and_kotak_adapter_stream_quotes(tmp_path):
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)

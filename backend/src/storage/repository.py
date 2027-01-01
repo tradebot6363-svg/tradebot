@@ -2,7 +2,7 @@
 src/storage/repository.py
 Database repository operations for settings versions, daily snapshots, orders, and logs.
 """
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List
 from decimal import Decimal
 from sqlalchemy import select, update, desc, func
@@ -222,9 +222,16 @@ class EventLogger:
         level: str,
         category: str,
         event_name: str,
-        details: Optional[str] = None
+        details: Optional[str] = None,
+        timestamp: Optional[datetime] = None,
     ) -> None:
+        ts = timestamp
+        if ts is None:
+            ts = datetime.now(timezone.utc)
+        elif ts.tzinfo is not None:
+            ts = ts.astimezone(timezone.utc)
         evt = EventLog(
+            timestamp=ts,
             level=level,
             category=category,
             event_name=event_name,
@@ -232,6 +239,11 @@ class EventLogger:
         )
         session.add(evt)
         await session.commit()
+
+    @staticmethod
+    async def list_recent(session: AsyncSession, limit: int = 200) -> List[EventLog]:
+        stmt = select(EventLog).order_by(desc(EventLog.id)).limit(max(1, int(limit)))
+        return list((await session.execute(stmt)).scalars().all())
 
 
 

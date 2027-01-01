@@ -7,7 +7,7 @@ import asyncio
 import json
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict
 
 import zoneinfo
@@ -69,6 +69,46 @@ async def _persist(level: str, category: str, event_name: str, message: str) -> 
             await EventLogger.log_event(s, level, category, event_name, message)
     except Exception as exc:  # journaling must never break trading
         logger.debug("Event persistence failed: %s", exc)
+
+
+def format_event_entry(row: Any) -> Dict[str, Any]:
+    ts = getattr(row, "timestamp", None)
+    if ts is None:
+        ts_str = ""
+    else:
+        aware = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts
+        ts_str = aware.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "timestamp": ts_str,
+        "level": getattr(row, "level", "INFO"),
+        "category": getattr(row, "category", "SYSTEM"),
+        "event_name": getattr(row, "event_name", "EVENT"),
+        "message": getattr(row, "details", None) or "",
+    }
+
+
+async def load_journal_from_db(session_factory=None, limit: int = 200) -> int:
+    """Hydrate in-memory UI journal from recent DB rows on process startup."""
+    from src.storage.repository import EventLogger
+    if session_factory is None:
+        from src.storage.session import AsyncSessionLocal
+        session_factory = AsyncSessionLocal
+    try:
+        async with session_factory() as s:
+            rows = await EventLogger.list_recent(s, limit=limit)
+    except Exception as exc:
+        logger.warning("Failed restoring decision journal from DB: %s", exc)
+        return 0
+    restored = [format_event_entry(row) for row in rows]
+    existing = list(state_cache.get("event_journal") or [])
+    if existing:
+        seen = {(e.get("timestamp"), e.get("category"), e.get("event_name"), e.get("message")) for e in existing}
+        restored = existing + [
+            item for item in restored
+            if (item.get("timestamp"), item.get("category"), item.get("event_name"), item.get("message")) not in seen
+        ]
+    state_cache["event_journal"] = restored[:max(1, int(limit))]
+    return len(state_cache["event_journal"])
 
 
 def _sanitize_json(value: Any) -> Any:

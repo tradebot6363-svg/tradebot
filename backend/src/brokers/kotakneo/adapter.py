@@ -538,9 +538,12 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
             if not st["started"]:
                 stream.start()
             items = [self._stream_item(inst) for inst in inst_list]
-            stream.subscribe_items(items)
+            had_ticks = stream.has_any_cached(items) if hasattr(stream, "has_any_cached") else True
+            added_count = stream.subscribe_items(items) or 0
             if not st["connected"] and not st.get("connected_once", False) and not st.get("last_error"):
                 await asyncio.to_thread(stream._started.wait, 5.0)
+            if stream.status()["connected"] and (added_count > 0 or not had_ticks):
+                await asyncio.to_thread(stream.wait_for_items, items, self._stream_max_age_seconds, 1.5)
             out: Dict[str, Quote] = {}
             for inst, (seg, identifier, intent) in zip(inst_list, items):
                 is_index = intent == "index"

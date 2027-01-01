@@ -168,6 +168,7 @@ async def run_server():
         raise SystemExit("Engine lease acquisition did not yield a fencing token.")
     await settings_routes.load_from_db()
     await strikes.load_pool()
+    await monitor.load_journal_from_db()
 
     engine = TradingEngine(
         settings=global_settings,
