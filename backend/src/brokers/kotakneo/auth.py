@@ -6,7 +6,8 @@ Automated authentication for Kotak Neo Trade API v2:
 """
 from dataclasses import dataclass
 import logging
-from typing import Optional
+from typing import Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import pyotp
@@ -14,6 +15,10 @@ import pyotp
 logger = logging.getLogger("TradeBot.KotakNeoAuth")
 
 DEFAULT_LOGIN_BASE_URL = "https://mis.kotaksecurities.com"
+DEFAULT_SFEED_WEBSOCKET_URL = "wss://sfeed.kotaksecurities.com/apifeed"
+CONFIG_SERVICE_URL_PROD = "https://lapi.kotaksecurities.com/5config/config"
+CONFIG_SERVICE_URL_UAT = "https://qapi.kotaksecurities.online/5config/config"
+_WS_SCHEME = {"https": "wss", "http": "ws"}
 
 
 @dataclass(frozen=True)
@@ -24,6 +29,28 @@ class KotakNeoSession:
     api_key: str
     ucc: str
     greeting_name: Optional[str] = None
+    data_center: Optional[str] = None
+    feed_url: Optional[str] = None
+    rt_url: Optional[str] = None
+    sfeed_websocket_url: Optional[str] = None
+    order_feed_url: Optional[str] = None
+
+
+def to_websocket_scheme(url: str) -> str:
+    """Normalize an http(s) feed URL to ws(s), preserving host, path, and query."""
+    parts = urlsplit(str(url).strip())
+    scheme = _WS_SCHEME.get(parts.scheme.lower(), parts.scheme)
+    return urlunsplit((scheme, parts.netloc, parts.path, parts.query, parts.fragment))
+
+
+def resolve_sfeed_url(session: KotakNeoSession) -> str:
+    """Pick the active SFeed WebSocket endpoint from dynamic config -> feedUrl -> default."""
+    raw = (
+        getattr(session, "sfeed_websocket_url", None)
+        or getattr(session, "feed_url", None)
+        or DEFAULT_SFEED_WEBSOCKET_URL
+    )
+    return to_websocket_scheme(raw)
 
 
 def _normalize_mobile(mobile_number: str) -> str:
@@ -71,6 +98,36 @@ class KotakNeoAuthenticator:
         if not self.totp_secret:
             raise ValueError("KOTAKNEO_TOTP_SECRET is not configured")
         return pyotp.TOTP(self.totp_secret).now()
+
+    async def _resolve_dynamic_urls(
+        self, client: httpx.AsyncClient, data_center: Optional[str]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        if not data_center:
+            return None, None
+        is_uat = "d-mis" in self.login_base_url.lower()
+        cfg_url = CONFIG_SERVICE_URL_UAT if is_uat else CONFIG_SERVICE_URL_PROD
+        env_name = "qa" if is_uat else "prod"
+        try:
+            resp = await client.get(
+                cfg_url,
+                params={"appVersion": "3.0.15", "platform": "api", "environment": env_name},
+                timeout=5.0,
+            )
+            if resp.status_code >= 400:
+                return None, None
+            body = resp.json()
+            configs = ((body.get("data") or {}).get("configs") or {}) if isinstance(body, dict) else {}
+            source = configs.get(f"{data_center}_broadcast_source")
+            if not source:
+                return None, None
+            sfeed_url = configs.get(f"{data_center}_{source}_broadcast_endpoint")
+            order_url = configs.get(f"{data_center}_{source}_interactive_endpoint")
+            return (
+                str(sfeed_url).strip() if sfeed_url else None,
+                str(order_url).strip() if order_url else None,
+            )
+        except Exception:
+            return None, None
 
     async def create_session(self, client: Optional[httpx.AsyncClient] = None) -> KotakNeoSession:
         self.validate_credentials()
@@ -137,18 +194,32 @@ class KotakNeoAuthenticator:
             session_sid = step2_data.get("sid") or view_sid
             base_url = str(step2_data.get("baseUrl") or self.login_base_url).rstrip("/")
             greeting_name = str(step2_data.get("greetingName") or "").strip() or None
+            data_center = str(step2_data.get("dataCenter") or "").strip() or None
+            feed_url = str(step2_data.get("feedUrl") or "").strip() or None
+            rt_url = str(step2_data.get("rtUrl") or "").strip() or None
+            resolved_ucc = str(step2_data.get("ucc") or self.ucc).strip() or self.ucc
             if not session_token or not session_sid or step2_json.get("stat") == "Not_Ok":
                 msg = step2_json.get("emsg") or step2_json.get("message") or "Missing session token"
                 raise RuntimeError(f"Kotak Neo tradeApiValidate failed: {msg}")
 
-            logger.info("Authenticated Kotak Neo session (baseUrl=%s).", base_url)
+            sfeed_ws_url, order_ws_url = await self._resolve_dynamic_urls(client, data_center)
+            logger.info(
+                "Authenticated Kotak Neo session (baseUrl=%s, dataCenter=%s).",
+                base_url,
+                data_center or "unknown",
+            )
             return KotakNeoSession(
                 session_token=str(session_token),
                 session_sid=str(session_sid),
                 base_url=base_url,
                 api_key=self.api_key,
-                ucc=self.ucc,
+                ucc=resolved_ucc,
                 greeting_name=greeting_name,
+                data_center=data_center,
+                feed_url=feed_url,
+                rt_url=rt_url,
+                sfeed_websocket_url=sfeed_ws_url,
+                order_feed_url=order_ws_url,
             )
         finally:
             if own_client:

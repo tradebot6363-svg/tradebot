@@ -16,6 +16,8 @@ class SystemConfig(BaseSettings):
     data_directory: str = "./data"
     ticks_storage_directory: str = "./data/ticks"
     stale_feed_timeout_seconds: float = 10.0
+    ws_poll_interval_seconds: float = 0.25
+    rest_poll_interval_seconds: float = 1.0
     reconnect_backoff_base_seconds: float = 1.5
     max_reconnect_attempts: int = 10
 
@@ -126,6 +128,8 @@ class AppSettings(BaseSettings):
     KOTAKNEO_MPIN: str = ""
     KOTAKNEO_TOTP_SECRET: str = ""
     KOTAKNEO_LOGIN_BASE_URL: str = "https://mis.kotaksecurities.com"
+    KOTAKNEO_WEBSOCKET_ENABLED: bool = True
+    KOTAKNEO_STREAM_MAX_AGE_SECONDS: float = 10.0
     KOTAKNEO_QUOTE_DIAGNOSTICS: bool = False
     KOTAKNEO_DIAGNOSTIC_SYMBOLS: str = ""
     KOTAKNEO_DIAGNOSTIC_DURATION_SECONDS: int = 180

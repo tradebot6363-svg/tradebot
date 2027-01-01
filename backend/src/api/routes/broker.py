@@ -83,11 +83,13 @@ async def test_connection():
                 mpin=global_settings.KOTAKNEO_MPIN,
                 totp_secret=global_settings.KOTAKNEO_TOTP_SECRET,
                 login_base_url=global_settings.KOTAKNEO_LOGIN_BASE_URL,
+                use_websocket=global_settings.KOTAKNEO_WEBSOCKET_ENABLED,
+                stream_max_age_seconds=global_settings.KOTAKNEO_STREAM_MAX_AGE_SECONDS,
             )
             if not await broker.authenticate():
                 raise HTTPException(status_code=502, detail="Kotak Neo authentication failed. Check API key, UCC, mobile number, MPIN and TOTP secret.")
             spot = spot_instrument("NIFTY", "kotakneo")
-            attempts = 2
+            attempts = 12 if global_settings.KOTAKNEO_WEBSOCKET_ENABLED else 2
         else:
             from src.brokers.angelone.adapter import AngelOneBrokerAdapter
             broker = AngelOneBrokerAdapter(
@@ -111,6 +113,9 @@ async def test_connection():
                 break
             if attempt < attempts - 1:
                 await asyncio.sleep(0.25)
+        if quote is None and broker_type == "KOTAKNEO" and hasattr(broker, "get_rest_quotes"):
+            rest_quotes = await broker.get_rest_quotes([spot])
+            quote = rest_quotes.get(spot.tradingsymbol)
         if quote is None:
             raise HTTPException(status_code=502, detail="Authentication succeeded, but the NIFTY quote probe failed. Check market hours, subscription and broker data permissions.")
         return {

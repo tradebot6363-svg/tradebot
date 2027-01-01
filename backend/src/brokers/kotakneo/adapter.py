@@ -16,7 +16,7 @@ from urllib.parse import quote
 import httpx
 
 from src.brokers.base import IBrokerAdapter
-from src.brokers.kotakneo.auth import KotakNeoAuthenticator, KotakNeoSession
+from src.brokers.kotakneo.auth import KotakNeoAuthenticator, KotakNeoSession, resolve_sfeed_url
 from src.brokers.models import (
     quote_timestamp,
     BrokerOrderRequest,
@@ -274,9 +274,13 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
         mpin: str,
         totp_secret: str,
         login_base_url: str = "https://mis.kotaksecurities.com",
+        use_websocket: bool = True,
+        stream_max_age_seconds: float = 10.0,
     ):
         self.api_key = api_key.strip()
         self.ucc = ucc.strip()
+        self.use_websocket = bool(use_websocket)
+        self._stream_max_age_seconds = max(1.0, float(stream_max_age_seconds))
         self.auth = KotakNeoAuthenticator(
             api_key=api_key,
             ucc=ucc,
@@ -293,6 +297,7 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
         self._symbol_token_map: Dict[str, str] = {}
         self._order_meta: Dict[str, Dict[str, str]] = {}
         self._auth_lock = asyncio.Lock()
+        self._market_stream = None
         self.quote_diagnostics = None
 
     def _http(self) -> httpx.AsyncClient:
@@ -388,8 +393,28 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
 
     # ------------------------------------------------------------------ auth
     async def authenticate(self) -> bool:
+        prior_stream = self._market_stream
+        prior_subs = prior_stream.desired_subscriptions() if prior_stream is not None else []
         try:
             self._session = await self.auth.create_session(client=self._http())
+            if self.use_websocket:
+                from src.brokers.kotakneo.market_stream import KotakNeoMarketStream
+
+                if prior_stream is not None:
+                    prior_stream.close()
+                stream = KotakNeoMarketStream(
+                    session_token=self._session.session_token,
+                    session_sid=self._session.session_sid,
+                    ucc=self._session.ucc,
+                    url=resolve_sfeed_url(self._session),
+                )
+                if prior_subs:
+                    stream.subscribe_items(prior_subs)
+                    stream.start()
+                self._market_stream = stream
+            elif prior_stream is not None:
+                prior_stream.close()
+                self._market_stream = None
             return True
         except Exception as exc:
             logger.error("Kotak Neo authentication failed: %s", exc)
@@ -397,6 +422,12 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
             return False
 
     async def logout(self) -> None:
+        if self._market_stream is not None:
+            try:
+                self._market_stream.close()
+            except Exception:
+                pass
+            self._market_stream = None
         if self._session is not None:
             try:
                 await self._post_jdata("/quick/user/logout", {})
@@ -482,7 +513,95 @@ class KotakNeoBrokerAdapter(IBrokerAdapter):
         return spot_instrument(underlying, "kotakneo")
 
     # ------------------------------------------------------------------ market data
+    def _stream_item(self, inst: InstrumentInfo) -> Tuple[str, str, str]:
+        seg = self._to_segment(inst.exchange)
+        if inst.instrument_type == "INDEX":
+            return (seg, inst.tradingsymbol, "index")
+        identifier = self._symbol_token_map.get(inst.tradingsymbol) or str(inst.instrument_token)
+        return (seg, identifier, "scrips")
+
     async def get_quotes(self, instruments: Iterable[InstrumentInfo]) -> Dict[str, Quote]:
+        """Return live Kotak SFeed WebSocket quotes when enabled, or REST quotes otherwise."""
+        inst_list = [i for i in instruments if i is not None]
+        if not inst_list:
+            return {}
+        if self._market_stream is not None:
+            return await self._get_stream_quotes(inst_list)
+        return await self.get_rest_quotes(inst_list)
+
+    async def _get_stream_quotes(self, inst_list: List[InstrumentInfo]) -> Dict[str, Quote]:
+        stream = self._market_stream
+        if stream is None:
+            return {}
+        try:
+            st = stream.status()
+            if not st["started"]:
+                stream.start()
+            items = [self._stream_item(inst) for inst in inst_list]
+            stream.subscribe_items(items)
+            if not st["connected"] and not st.get("connected_once", False) and not st.get("last_error"):
+                await asyncio.to_thread(stream._started.wait, 5.0)
+            out: Dict[str, Quote] = {}
+            for inst, (seg, identifier, intent) in zip(inst_list, items):
+                is_index = intent == "index"
+                tick = stream.snapshot(seg, identifier, self._stream_max_age_seconds, is_index=is_index)
+                if tick is None:
+                    continue
+                if self.quote_diagnostics:
+                    try:
+                        ts_str = str(tick.raw_timestamp) if tick.raw_timestamp else ""
+                        self.quote_diagnostics.raw(
+                            inst.tradingsymbol,
+                            {"ltp": str(tick.ltp), "lstup_time": ts_str, "timestamp": ts_str},
+                            "sfeed_ws",
+                            tick.observed_at,
+                            datetime.fromtimestamp(tick.received_at, timezone.utc),
+                        )
+                    except Exception as exc:
+                        logger.warning("Quote diagnostics skipped (%s)", type(exc).__name__)
+                out[inst.tradingsymbol] = Quote(
+                    symbol=inst.tradingsymbol,
+                    ltp=tick.ltp,
+                    open=tick.open_price,
+                    observed_at=tick.observed_at,
+                    bid=tick.bid,
+                    ask=tick.ask,
+                    depth_qty=tick.depth_qty,
+                )
+            return out
+        except Exception as exc:
+            logger.error("Kotak Neo WebSocket quote read failed: %s", exc, exc_info=True)
+            return {}
+
+    async def reconcile_market_data(self, instruments: Iterable[InstrumentInfo]) -> None:
+        """Reconcile Kotak Neo WebSocket subscriptions to the engine's desired set."""
+        if self._market_stream is None:
+            return
+        desired = [self._stream_item(inst) for inst in instruments if inst is not None]
+        self._market_stream.reconcile(desired)
+
+    def market_stream_status(self) -> dict:
+        if self._market_stream is not None:
+            return self._market_stream.status()
+        if not self.use_websocket:
+            return {
+                "started": False,
+                "connected": False,
+                "subscribed_instruments": 0,
+                "cached_ticks": 0,
+                "last_message_age_seconds": None,
+                "last_error": "WebSocket disabled (REST mode)",
+            }
+        return {
+            "started": False,
+            "connected": False,
+            "subscribed_instruments": 0,
+            "cached_ticks": 0,
+            "last_message_age_seconds": None,
+            "last_error": "Not authenticated",
+        }
+
+    async def get_rest_quotes(self, instruments: Iterable[InstrumentInfo]) -> Dict[str, Quote]:
         if self._session is None:
             return {}
         inst_list = [i for i in instruments if i is not None]

@@ -204,7 +204,14 @@ def test_kotakneo_instruments_quotes_orders_and_positions(tmp_path, monkeypatch)
             )
         raise AssertionError(f"Unexpected URL {request.url}")
 
-    adapter = KotakNeoBrokerAdapter("k", "UCC1", "9876543210", "123456", "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+    adapter = KotakNeoBrokerAdapter(
+        "k",
+        "UCC1",
+        "9876543210",
+        "123456",
+        "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        use_websocket=False,
+    )
     adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
     async def scenario():

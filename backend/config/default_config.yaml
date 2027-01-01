@@ -3,6 +3,8 @@ system:
   data_directory: "./data"
   ticks_storage_directory: "./data/ticks"
   stale_feed_timeout_seconds: 10.0
+  ws_poll_interval_seconds: 0.25
+  rest_poll_interval_seconds: 1.0
   reconnect_backoff_base_seconds: 1.5
   max_reconnect_attempts: 10
 

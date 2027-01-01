@@ -56,7 +56,16 @@ def _kotakneo(settings):
         mpin=settings.KOTAKNEO_MPIN,
         totp_secret=settings.KOTAKNEO_TOTP_SECRET,
         login_base_url=settings.KOTAKNEO_LOGIN_BASE_URL,
+        use_websocket=settings.KOTAKNEO_WEBSOCKET_ENABLED,
+        stream_max_age_seconds=settings.KOTAKNEO_STREAM_MAX_AGE_SECONDS,
     )
+
+
+def engine_poll_interval(settings) -> float:
+    broker_type = str(settings.BROKER_TYPE or "").upper()
+    if broker_type == "ANGELONE" or (broker_type == "KOTAKNEO" and settings.KOTAKNEO_WEBSOCKET_ENABLED):
+        return max(0.05, float(settings.system.ws_poll_interval_seconds))
+    return max(0.05, float(settings.system.rest_poll_interval_seconds))
 
 
 def create_broker_adapter(settings):
@@ -170,6 +179,7 @@ async def run_server():
         get_pool=strikes.get_pool_config,
         log=monitor.append_event_log,
         broadcast=broadcast_state,
+        poll_interval=engine_poll_interval(global_settings),
     )
     set_engine(engine)
     engine.configure_lease(lease_key, owner_id, fencing_token)
